@@ -23,7 +23,7 @@ OBJ_ID=$(curl -sf -X POST "$BASE_URL/api/boards/$BOARD_ID/objects" \
   | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.id);")
 echo "   PASS: created object=$OBJ_ID"
 
-echo "4. Verifying RBAC blocks viewer & commenter writes (expect 403)..."
+echo "4. Verifying RBAC blocks viewer & commenter object writes (expect 403)..."
 VIEWER_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/boards/$BOARD_ID/objects" \
   -H "Authorization: Bearer $VIEWER" \
   -H "Content-Type: application/json" \
@@ -36,22 +36,48 @@ COMMENTER_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/b
   -d '{"type":"sticky","x":0,"y":0,"text":"Blocked"}')
 test "$COMMENTER_CODE" -eq 403 && echo "   PASS: commenter rejected with 403"
 
-echo "5. Patching object as owner..."
+echo "5. Verifying comment RBAC (commenter allowed 201, viewer blocked 403)..."
+COMMENTER_COMMENT_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/boards/$BOARD_ID/comments" \
+  -H "Authorization: Bearer $COMMENTER" \
+  -H "Content-Type: application/json" \
+  -d '{"x":140,"y":140,"text":"Looks good @owner"}')
+test "$COMMENTER_COMMENT_CODE" -eq 201 && echo "   PASS: commenter created comment (201)"
+
+VIEWER_COMMENT_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/boards/$BOARD_ID/comments" \
+  -H "Authorization: Bearer $VIEWER" \
+  -H "Content-Type: application/json" \
+  -d '{"x":140,"y":140,"text":"Blocked"}')
+test "$VIEWER_COMMENT_CODE" -eq 403 && echo "   PASS: viewer blocked from commenting (403)"
+
+echo "6. Patching object as owner..."
 curl -sf -X PATCH "$BASE_URL/api/boards/$BOARD_ID/objects/$OBJ_ID" \
   -H "Authorization: Bearer $OWNER" \
   -H "Content-Type: application/json" \
   -d '{"text":"Updated API test note"}' | grep -q "$OBJ_ID" && echo "   PASS: patched object"
 
-echo "6. Starting async AI diagram job..."
+echo "7. Starting async AI diagram job & polling..."
 JOB_ID=$(curl -sf -X POST "$BASE_URL/api/boards/$BOARD_ID/ai" \
   -H "Authorization: Bearer $OWNER" \
   -H "Content-Type: application/json" \
   -d '{"task":"diagram","prompt":"Client -> API -> DB"}' \
   | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.jobId);")
-sleep 1.2
-AI_STATUS=$(curl -sf "$BASE_URL/api/boards/$BOARD_ID/ai/$JOB_ID" \
-  -H "Authorization: Bearer $OWNER" \
-  | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.status);")
+
+AI_STATUS="queued"
+for _ in $(seq 1 30); do
+  AI_STATUS=$(curl -sf "$BASE_URL/api/boards/$BOARD_ID/ai/$JOB_ID" \
+    -H "Authorization: Bearer $OWNER" \
+    | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.status);")
+  if [ "$AI_STATUS" = "done" ] || [ "$AI_STATUS" = "error" ]; then
+    break
+  fi
+  sleep 0.3
+done
 test "$AI_STATUS" = "done" && echo "   PASS: AI job completed ($JOB_ID)"
+
+echo "8. Verifying anchored AI connectors use fromId/toId..."
+curl -sf "$BASE_URL/api/boards/$BOARD_ID/objects" \
+  -H "Authorization: Bearer $OWNER" \
+  | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); const ok = (d.objects || []).some(o => o.type === 'connector' && o.fromId && o.toId); if (!ok) { console.error('Missing anchored connector with fromId/toId'); process.exit(1); }" \
+  && echo "   PASS: AI connectors use fromId/toId"
 
 echo "=== ALL EVAL CHECKS PASSED ==="

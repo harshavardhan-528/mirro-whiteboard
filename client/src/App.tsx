@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import StudioRibbon, { type AlignMode } from "./components/StudioRibbon";
 import StudioSidebar from "./components/StudioSidebar";
+import { API_BASE, getWsUrl } from "./config";
 import {
   type AiJobStatus,
   type AiLogEntry,
@@ -102,6 +103,10 @@ export default function App() {
   const [objects, setObjects] = useState<BoardObject[]>([]);
   const [comments, setComments] = useState<CommentPin[]>([]);
   const [openCommentId, setOpenCommentId] = useState<string | null>(null);
+  const [draftComment, setDraftComment] = useState<{ x: number; y: number; text: string } | null>(null);
+  const [commentDraftText, setCommentDraftText] = useState("");
+  const [commentBusy, setCommentBusy] = useState(false);
+  const [commentError, setCommentError] = useState<string | null>(null);
   const [remoteCursors, setRemoteCursors] = useState<Record<string, RemoteCursor>>({});
 
   // Canvas & Studio UI State
@@ -202,7 +207,7 @@ export default function App() {
     const timer = window.setInterval(async () => {
       if (objects.length === 0 || objects.length === lastSavedCountRef.current) return;
       try {
-        const res = await fetch(`/api/boards/${boardId}/versions`, {
+        const res = await fetch(`${API_BASE}/api/boards/${boardId}/versions`, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
           body: JSON.stringify({ label: `Auto-save (${objects.length} objs)` }),
@@ -218,7 +223,9 @@ export default function App() {
   const fetchVersions = async () => {
     if (!boardId || !token) return;
     try {
-      const res = await fetch(`/api/boards/${boardId}/versions`, { headers: { Authorization: `Bearer ${token}` } });
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/versions`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
       if (res.ok) {
         const data = await res.json();
         setVersions(data.versions || []);
@@ -232,7 +239,7 @@ export default function App() {
     if (!boardId || !token || !canEdit) return;
     const label = customLabel?.trim() || versionName.trim() || `Checkpoint (${objects.length} objs)`;
     try {
-      const res = await fetch(`/api/boards/${boardId}/versions`, {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/versions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ label }),
@@ -253,7 +260,7 @@ export default function App() {
   const restoreVersion = async (versionId: string) => {
     if (!boardId || !token || !canEdit) return;
     try {
-      const res = await fetch(`/api/boards/${boardId}/versions/${versionId}/restore`, {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/versions/${versionId}/restore`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -273,7 +280,7 @@ export default function App() {
   const deleteVersion = async (versionId: string) => {
     if (!boardId || !token || !canEdit) return;
     try {
-      const res = await fetch(`/api/boards/${boardId}/versions/${versionId}`, {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/versions/${versionId}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -293,7 +300,7 @@ export default function App() {
     if (!boardId || !token || !canEdit) return;
     if (!window.confirm("Clear ALL server version history snapshots? Your current board will not be erased.")) return;
     try {
-      const res = await fetch(`/api/boards/${boardId}/versions`, {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/versions`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -356,7 +363,7 @@ export default function App() {
       return;
     }
 
-    fetch("/api/eval/session", { method: "POST" })
+    fetch(`${API_BASE}/api/eval/session`, { method: "POST" })
       .then((res) => res.json())
       .then((data) => {
         const tokensMap: Record<Role, string> = {
@@ -387,6 +394,9 @@ export default function App() {
     setArrowStartId(null);
     setSelectedIds([]);
     setEditingId(null);
+    setOpenCommentId(null);
+    setDraftComment(null);
+    setCommentError(null);
     if (nextRole !== "owner" && nextRole !== "editor") setAiOpen(false);
     const url = new URL(window.location.href);
     url.searchParams.set("token", nextToken);
@@ -400,19 +410,27 @@ export default function App() {
     docRef.current = doc;
     const yObjects = doc.getMap<BoardObject>("objects");
     const yComments = doc.getMap<CommentPin>("comments");
+    const yMeta = doc.getMap<unknown>("meta");
     undoRef.current = new Y.UndoManager([yObjects, yComments], { captureTimeout: 500 });
 
-    new IndexeddbPersistence(`mirro-${boardId}`, doc);
+    const idb = new IndexeddbPersistence(`mirro-${boardId}`, doc);
 
     const syncObjects = () => setObjects(Array.from(yObjects.values()));
     const syncComments = () => setComments(Array.from(yComments.values()));
+    const syncMeta = () => {
+      const remoteTitle = yMeta.get("title");
+      if (typeof remoteTitle === "string" && remoteTitle.trim()) {
+        setBoardTitle(remoteTitle);
+      }
+    };
     yObjects.observe(syncObjects);
     yComments.observe(syncComments);
+    yMeta.observe(syncMeta);
     syncObjects();
     syncComments();
+    syncMeta();
 
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?boardId=${boardId}&token=${token}`);
+    const ws = new WebSocket(getWsUrl(boardId, token));
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
 
@@ -457,6 +475,7 @@ export default function App() {
     return () => {
       clearInterval(pruneTimer);
       ws.close();
+      idb.destroy();
       doc.destroy();
     };
   }, [boardId, token]);
@@ -474,6 +493,170 @@ export default function App() {
       leftOffset + (window.innerWidth - leftOffset) / 2,
       topOffset + (window.innerHeight - topOffset) / 2
     );
+  };
+
+  // Board title sync
+  const updateBoardTitle = (nextTitle: string) => {
+    if (!canEdit) return;
+    setBoardTitle(nextTitle);
+    if (docRef.current && nextTitle.trim()) {
+      const yMeta = docRef.current.getMap<unknown>("meta");
+      docRef.current.transact(() => {
+        yMeta.set("title", nextTitle);
+      });
+    }
+  };
+
+  // Comment mutations (CRDT for owner/editor, REST for commenter)
+  const submitDraftComment = async () => {
+    if (!draftComment || !canComment) return;
+    const text = draftComment.text.trim();
+    if (!text) return;
+    setCommentError(null);
+
+    if (canEdit && docRef.current) {
+      const id = crypto.randomUUID();
+      const newPin: CommentPin = {
+        id,
+        x: draftComment.x,
+        y: draftComment.y,
+        text,
+        author: meRef.current.name,
+        color: meRef.current.color,
+        resolved: false,
+        createdAt: Date.now(),
+      };
+      docRef.current.transact(() => {
+        docRef.current?.getMap<CommentPin>("comments").set(id, newPin);
+      });
+      setDraftComment(null);
+      setOpenCommentId(id);
+      setCommentDraftText(text);
+      return;
+    }
+
+    if (!boardId || !token) return;
+    setCommentBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/comments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          x: draftComment.x,
+          y: draftComment.y,
+          text,
+          author: meRef.current.name,
+          color: meRef.current.color,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: `Failed (${res.status})` }));
+        setCommentError(err.error || `Failed (${res.status})`);
+        return;
+      }
+      const created: CommentPin = await res.json();
+      setComments((prev) => (prev.some((c) => c.id === created.id) ? prev : [...prev, created]));
+      setDraftComment(null);
+      setOpenCommentId(created.id);
+      setCommentDraftText(created.text);
+    } catch {
+      setCommentError("Network error posting comment.");
+    } finally {
+      setCommentBusy(false);
+    }
+  };
+
+  const saveCommentText = async (pin: CommentPin) => {
+    const text = commentDraftText.trim();
+    if (!text || !boardId || !token) return;
+    setCommentError(null);
+    setCommentBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/comments/${pin.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ text }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: `Failed (${res.status})` }));
+        setCommentError(err.error || `Failed (${res.status})`);
+        return;
+      }
+      const updated: CommentPin = await res.json();
+      setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      setCommentDraftText(updated.text);
+    } catch {
+      setCommentError("Network error saving comment.");
+    } finally {
+      setCommentBusy(false);
+    }
+  };
+
+  const toggleResolveComment = async (pin: CommentPin) => {
+    if (!canComment) return;
+    setCommentError(null);
+    const nextResolved = !pin.resolved;
+
+    if (canEdit && docRef.current) {
+      const yc = docRef.current.getMap<CommentPin>("comments");
+      const cur = yc.get(pin.id);
+      if (cur) docRef.current.transact(() => yc.set(pin.id, { ...cur, resolved: nextResolved }));
+      if (nextResolved) setOpenCommentId(null);
+      return;
+    }
+
+    if (!boardId || !token) return;
+    setCommentBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/comments/${pin.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ resolved: nextResolved }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: `Failed (${res.status})` }));
+        setCommentError(err.error || `Failed (${res.status})`);
+        return;
+      }
+      const updated: CommentPin = await res.json();
+      setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      if (nextResolved) setOpenCommentId(null);
+    } catch {
+      setCommentError("Network error updating comment.");
+    } finally {
+      setCommentBusy(false);
+    }
+  };
+
+  const deleteCommentPin = async (pin: CommentPin) => {
+    if (!canComment) return;
+    setCommentError(null);
+
+    if (canEdit && docRef.current) {
+      docRef.current.transact(() => docRef.current?.getMap<CommentPin>("comments").delete(pin.id));
+      setOpenCommentId(null);
+      return;
+    }
+
+    if (!boardId || !token) return;
+    setCommentBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/comments/${pin.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: `Failed (${res.status})` }));
+        setCommentError(err.error || `Failed (${res.status})`);
+        return;
+      }
+      setComments((prev) => prev.filter((c) => c.id !== pin.id));
+      setOpenCommentId(null);
+    } catch {
+      setCommentError("Network error deleting comment.");
+    } finally {
+      setCommentBusy(false);
+    }
   };
 
   // Object mutations
@@ -584,7 +767,6 @@ export default function App() {
           }
         });
     });
-    // Shift clipboard baseline so repeated pastes cascade cleanly
     clipboardRef.current = clipboardRef.current.map((o) =>
       o.type === "connector" ? o : { ...o, x: o.x + 28, y: o.y + 28 }
     );
@@ -705,6 +887,8 @@ export default function App() {
     setSelectedIds([]);
     setEditingId(null);
     setOpenCommentId(null);
+    setDraftComment(null);
+    setCommentError(null);
     pushAiLog("Board cleared (safety snapshot saved in History).", "info");
   };
 
@@ -762,9 +946,11 @@ export default function App() {
     const tpl = buildTemplateItems(kind);
     setBoardTitle(tpl.title);
     const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const yMeta = docRef.current.getMap<unknown>("meta");
     docRef.current.transact(() => {
       yObjects.clear();
       tpl.items.forEach((item) => yObjects.set(item.id, item));
+      yMeta.set("title", tpl.title);
     });
     setSelectedIds([]);
     setEditingId(null);
@@ -780,7 +966,7 @@ export default function App() {
     pushAiLog(`Queued AI ${task}: "${promptToSend.slice(0, 40)}"`, "info");
     setAiJob({ id: "pending", task, status: "queued", progress: 10, message: "Planning changes..." });
     try {
-      const res = await fetch(`/api/boards/${boardId}/ai`, {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/ai`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ task, prompt: promptToSend }),
@@ -794,7 +980,9 @@ export default function App() {
       const { jobId } = await res.json();
       const poll = window.setInterval(async () => {
         try {
-          const pollRes = await fetch(`/api/boards/${boardId}/ai/${jobId}`, { headers: { Authorization: `Bearer ${token}` } });
+          const pollRes = await fetch(`${API_BASE}/api/boards/${boardId}/ai/${jobId}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
           if (!pollRes.ok) {
             clearInterval(poll);
             return;
@@ -872,12 +1060,19 @@ export default function App() {
 
   const exportBoardPdf = () => {
     const { svg } = buildBoardSvg(objects, darkMode);
+    const safeTitle = boardTitle
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
     const win = window.open("", "_blank");
     if (!win) {
       pushAiLog("Pop-up blocked — allow pop-ups to export PDF.", "error");
       return;
     }
-    win.document.write(`<!doctype html><html><head><title>${boardTitle}</title><style>body{margin:0;padding:24px;display:flex;flex-direction:column;align-items:center;font-family:Inter,sans-serif;}h2{margin:0 0 12px;font-size:16px;}svg{max-width:100%;height:auto;border:1px solid #e2e8f0;border-radius:12px;}@media print{body{padding:0;}svg{border:none;}}</style></head><body><h2>${boardTitle}</h2>${svg}<script>window.onload=()=>setTimeout(()=>window.print(),200);</script></body></html>`);
+    win.document.write(
+      `<!doctype html><html><head><title>${safeTitle}</title><style>body{margin:0;padding:24px;display:flex;flex-direction:column;align-items:center;font-family:Inter,sans-serif;}h2{margin:0 0 12px;font-size:16px;}svg{max-width:100%;height:auto;border:1px solid #e2e8f0;border-radius:12px;}@media print{body{padding:0;}svg{border:none;}}</style></head><body><h2>${safeTitle}</h2>${svg}<script>window.onload=()=>setTimeout(()=>window.print(),200);</script></body></html>`
+    );
     win.document.close();
     setExportOpen(false);
     pushAiLog("Opened print-ready PDF view.", "done");
@@ -890,7 +1085,6 @@ export default function App() {
     setNotifOpen(false);
     if (e.button === 2) return;
 
-    // Middle click, Hand tool, or Spacebar -> Pan
     if (e.button === 1 || tool === "hand" || spaceHeld) {
       e.preventDefault();
       dragRef.current = {
@@ -910,26 +1104,16 @@ export default function App() {
     if (tool === "comment") {
       if (!canComment) return;
       const pos = toWorld(e.clientX, e.clientY);
-      const id = crypto.randomUUID();
-      docRef.current?.transact(() => {
-        docRef.current?.getMap<CommentPin>("comments").set(id, {
-          id,
-          x: Math.round(pos.x),
-          y: Math.round(pos.y),
-          text: "",
-          author: meRef.current.name,
-          color: meRef.current.color,
-          resolved: false,
-          createdAt: Date.now(),
-        });
-      });
-      setOpenCommentId(id);
+      setDraftComment({ x: Math.round(pos.x), y: Math.round(pos.y), text: "" });
+      setOpenCommentId(null);
+      setCommentError(null);
       setTool("select");
       return;
     }
 
     if (!e.shiftKey) setSelectedIds([]);
     setOpenCommentId(null);
+    setCommentError(null);
     const startW = toWorld(e.clientX, e.clientY);
     dragRef.current = {
       mode: "marquee",
@@ -1038,7 +1222,6 @@ export default function App() {
       const movingSet = new Set(movingIds);
       const others = allVisibleBoxes.filter((o) => !movingSet.has(o.id));
 
-      // Compute combined bounding box for smart magnetic alignment guides
       const xs = movingIds.map((id) => drag.moveSnapshot![id].x + rawDx);
       const rights = movingIds.map((id) => drag.moveSnapshot![id].x + drag.moveSnapshot![id].w + rawDx);
       const ys = movingIds.map((id) => drag.moveSnapshot![id].y + rawDy);
@@ -1080,7 +1263,6 @@ export default function App() {
       const sin = Math.sin(rad);
       const wx = (e.clientX - drag.startX) / zoom;
       const wy = (e.clientY - drag.startY) / zoom;
-      // Rotate delta into local object frame
       const ldx = wx * cos + wy * sin;
       const ldy = -wx * sin + wy * cos;
 
@@ -1151,13 +1333,11 @@ export default function App() {
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
       const nextZoom = Math.min(3, Math.max(0.25, zoom - e.deltaY * 0.0015));
-      // Zoom smoothly around cursor
       const wx = (e.clientX - pan.x) / zoom;
       const wy = (e.clientY - pan.y) / zoom;
       setZoom(nextZoom);
       setPan({ x: e.clientX - wx * nextZoom, y: e.clientY - wy * nextZoom });
     } else {
-      // Smooth Figma/Canva wheel panning
       setPan((prev) => ({ x: prev.x - e.deltaX, y: prev.y - e.deltaY }));
     }
   };
@@ -1238,6 +1418,8 @@ export default function App() {
         setTool("select");
         setSelectedIds([]);
         setOpenCommentId(null);
+        setDraftComment(null);
+        setCommentError(null);
         return;
       }
 
@@ -1281,7 +1463,6 @@ export default function App() {
         return;
       }
 
-      // Precision arrow-key nudging (1px, or 10px with Shift)
       if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && s.selectedIds.length > 0 && s.canEdit) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 1;
@@ -1444,7 +1625,6 @@ export default function App() {
           obj.type === "text" || isDiamond ? "" : obj.type === "sticky" ? "shadow-md" : "shadow-sm"
         } ${isSelected || isArrowStart ? "ring-2 ring-indigo-500 ring-offset-0" : ""}`}
       >
-        {/* Crisp SVG polygon for Diamond decision nodes */}
         {isDiamond && (
           <svg
             viewBox="0 0 100 100"
@@ -1464,7 +1644,6 @@ export default function App() {
 
         {obj.locked && <Lock size={12} className="absolute top-1.5 right-1.5 text-slate-600 opacity-70 pointer-events-none" />}
 
-        {/* View Mode vs Double-Click Edit Mode */}
         {isEditing ? (
           <textarea
             autoFocus
@@ -1504,7 +1683,6 @@ export default function App() {
           </div>
         )}
 
-        {/* 4-Side Hover Anchor Dots (Drag to Connect Curved Arrow) */}
         {canEdit && !isEditing && !presentMode && obj.type !== "frame" && obj.type !== "text" &&
           anchorDots.map((dot) => (
             <button
@@ -1526,7 +1704,6 @@ export default function App() {
             />
           ))}
 
-        {/* Rotation Handle (Single Selected) */}
         {isSingle && canEdit && !obj.locked && !presentMode && (
           <div
             onMouseDown={(e) => {
@@ -1548,7 +1725,6 @@ export default function App() {
           </div>
         )}
 
-        {/* 8-Way Resize Handles (Single Selected) */}
         {isSingle && canEdit && !obj.locked && !presentMode &&
           resizeHandles.map((rh) => (
             <div
@@ -1621,9 +1797,12 @@ export default function App() {
             </div>
             <input
               value={boardTitle}
-              onChange={(e) => setBoardTitle(e.target.value)}
-              className="bg-transparent outline-none text-xs font-semibold w-40 truncate hover:bg-slate-500/10 focus:bg-slate-500/10 px-1.5 py-1 rounded"
-              title="Rename board"
+              readOnly={!canEdit}
+              onChange={(e) => updateBoardTitle(e.target.value)}
+              className={`bg-transparent outline-none text-xs font-semibold w-40 truncate px-1.5 py-1 rounded ${
+                canEdit ? "hover:bg-slate-500/10 focus:bg-slate-500/10" : "opacity-85 cursor-default"
+              }`}
+              title={canEdit ? "Rename board (synced)" : "Board title (read-only)"}
             />
             <span
               className={`text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${
@@ -1728,7 +1907,13 @@ export default function App() {
                       {notifications.map((n) => (
                         <button
                           key={n.id}
-                          onClick={() => { setOpenCommentId(n.commentId); setNotifOpen(false); }}
+                          onClick={() => {
+                            const target = comments.find((c) => c.id === n.commentId);
+                            if (target) setCommentDraftText(target.text);
+                            setCommentError(null);
+                            setOpenCommentId(n.commentId);
+                            setNotifOpen(false);
+                          }}
                           className={`text-left p-2 rounded-xl border text-[11px] hover:border-indigo-500 ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
                         >
                           <div className="flex justify-between font-semibold mb-0.5">
@@ -2149,7 +2334,7 @@ export default function App() {
 
       {/* Infinite Canvas World Layer */}
       <div className="absolute top-0 left-0 origin-top-left pointer-events-none" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
-        {/* Layer 1: Frames (enabled pointer events per node) */}
+        {/* Layer 1: Frames */}
         <div className="pointer-events-auto">{visibleFrames.map(renderNode)}</div>
 
         {/* Layer 2: Dynamic Curved SVG Connectors + Live Preview + Alignment Guides */}
@@ -2220,7 +2405,6 @@ export default function App() {
             />
           )}
 
-          {/* Magnetic Alignment Guide Lines */}
           {guides.map((g, i) =>
             g.axis === "x" ? (
               <line key={i} x1={g.pos} y1={g.from} x2={g.pos} y2={g.to} stroke="#EC4899" strokeWidth={1.25 / zoom} strokeDasharray={`${4 / zoom} ${3 / zoom}`} />
@@ -2246,46 +2430,134 @@ export default function App() {
           {comments.map((pin) => (
             <div key={pin.id} style={{ left: pin.x, top: pin.y }} className="absolute z-30" onMouseDown={(e) => e.stopPropagation()}>
               <button
-                onClick={() => setOpenCommentId(openCommentId === pin.id ? null : pin.id)}
-                className="w-7 h-7 rounded-full rounded-bl-none flex items-center justify-center text-white shadow-md ring-2 ring-white hover:scale-110 transition"
-                style={{ backgroundColor: pin.color }}
-                title={`Comment by ${pin.author}`}
+                onClick={() => {
+                  const nextId = openCommentId === pin.id ? null : pin.id;
+                  setOpenCommentId(nextId);
+                  setCommentError(null);
+                  if (nextId) setCommentDraftText(pin.text);
+                }}
+                className={`w-7 h-7 rounded-full rounded-bl-none flex items-center justify-center text-white shadow-md ring-2 ring-white hover:scale-110 transition ${
+                  pin.resolved ? "opacity-75" : ""
+                }`}
+                style={{ backgroundColor: pin.resolved ? "#10B981" : pin.color }}
+                title={`${pin.resolved ? "[Resolved] " : ""}Comment by ${pin.author}`}
               >
-                <MessageSquare size={13} />
+                {pin.resolved ? <Check size={13} /> : <MessageSquare size={13} />}
               </button>
               {openCommentId === pin.id && (
-                <div className={`mt-1 w-60 rounded-xl shadow-xl border p-2.5 flex flex-col gap-2 ${panelClass}`}>
-                  <div className="flex items-center justify-between text-[11px] font-semibold opacity-70">
-                    <span>{pin.author}</span>
+                <div className={`mt-1 w-64 rounded-xl shadow-xl border p-2.5 flex flex-col gap-2 ${panelClass}`}>
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold opacity-80">
+                    <span className="truncate">{pin.author}</span>
                     {canComment && (
-                      <button
-                        onClick={() => {
-                          docRef.current?.transact(() => docRef.current?.getMap<CommentPin>("comments").delete(pin.id));
-                          setOpenCommentId(null);
-                        }}
-                        className="flex items-center gap-1 text-emerald-500 hover:underline"
-                      >
-                        <Check size={12} /> Resolve
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          disabled={commentBusy}
+                          onClick={() => toggleResolveComment(pin)}
+                          className="flex items-center gap-1 text-emerald-500 hover:underline disabled:opacity-50"
+                        >
+                          <Check size={12} /> {pin.resolved ? "Reopen" : "Resolve"}
+                        </button>
+                        <button
+                          disabled={commentBusy}
+                          onClick={() => deleteCommentPin(pin)}
+                          className="p-0.5 text-red-500 hover:bg-red-500/15 rounded disabled:opacity-50"
+                          title="Delete comment"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
                     )}
                   </div>
                   <textarea
                     autoFocus={canComment}
                     readOnly={!canComment}
-                    value={pin.text}
+                    value={canEdit || !canComment ? pin.text : commentDraftText}
                     onChange={(e) => {
-                      const yc = docRef.current?.getMap<CommentPin>("comments");
-                      const cur = yc?.get(pin.id);
-                      if (cur && yc) docRef.current?.transact(() => yc.set(pin.id, { ...cur, text: e.target.value }));
+                      if (canEdit) {
+                        const yc = docRef.current?.getMap<CommentPin>("comments");
+                        const cur = yc?.get(pin.id);
+                        if (cur && yc) docRef.current?.transact(() => yc.set(pin.id, { ...cur, text: e.target.value }));
+                      } else if (canComment) {
+                        setCommentDraftText(e.target.value);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (!canEdit && canComment && (e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        saveCommentText(pin);
+                      }
                     }}
                     placeholder={canComment ? "Write a comment (try @owner)..." : "Read-only"}
                     rows={3}
-                    className={`w-full text-xs border rounded-lg p-1.5 outline-none focus:ring-2 focus:ring-indigo-500 resize-none ${darkMode ? "bg-slate-800 border-slate-600" : "bg-slate-50 border-slate-200"}`}
+                    className={`w-full text-xs border rounded-lg p-1.5 outline-none focus:ring-2 focus:ring-indigo-500 resize-none ${
+                      pin.resolved ? "line-through opacity-70" : ""
+                    } ${darkMode ? "bg-slate-800 border-slate-600" : "bg-slate-50 border-slate-200"}`}
                   />
+                  {commentError && <div className="text-[10px] text-red-500">{commentError}</div>}
+                  {!canEdit && canComment && (
+                    <div className="flex justify-end">
+                      <button
+                        disabled={commentBusy || !commentDraftText.trim() || commentDraftText.trim() === pin.text.trim()}
+                        onClick={() => saveCommentText(pin)}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold disabled:opacity-40"
+                      >
+                        {commentBusy ? "Saving..." : "Save"}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           ))}
+
+          {/* Draft Comment Composer */}
+          {draftComment && (
+            <div style={{ left: draftComment.x, top: draftComment.y }} className="absolute z-40" onMouseDown={(e) => e.stopPropagation()}>
+              <div
+                className="w-7 h-7 rounded-full rounded-bl-none flex items-center justify-center text-white shadow-md ring-2 ring-white"
+                style={{ backgroundColor: meRef.current.color }}
+              >
+                <MessageSquare size={13} />
+              </div>
+              <div className={`mt-1 w-64 rounded-xl shadow-xl border p-2.5 flex flex-col gap-2 ${panelClass}`}>
+                <div className="flex items-center justify-between text-[11px] font-semibold opacity-80">
+                  <span>New comment ({meRef.current.name})</span>
+                  <button
+                    onClick={() => { setDraftComment(null); setCommentError(null); }}
+                    className="opacity-60 hover:opacity-100"
+                    title="Cancel"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+                <textarea
+                  autoFocus
+                  value={draftComment.text}
+                  onChange={(e) => setDraftComment((prev) => (prev ? { ...prev, text: e.target.value } : null))}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      submitDraftComment();
+                    }
+                  }}
+                  placeholder="Write a comment (try @owner)..."
+                  rows={3}
+                  className={`w-full text-xs border rounded-lg p-1.5 outline-none focus:ring-2 focus:ring-indigo-500 resize-none ${darkMode ? "bg-slate-800 border-slate-600" : "bg-slate-50 border-slate-200"}`}
+                />
+                {commentError && <div className="text-[10px] text-red-500">{commentError}</div>}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] opacity-50">Ctrl+Enter to post</span>
+                  <button
+                    disabled={commentBusy || !draftComment.text.trim()}
+                    onClick={submitDraftComment}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold disabled:opacity-40"
+                  >
+                    {commentBusy ? "Posting..." : "Post"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Live Remote Cursors */}

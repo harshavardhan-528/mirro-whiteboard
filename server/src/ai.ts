@@ -1,137 +1,518 @@
 import { v4 as uuidv4 } from "uuid";
 
+export type ShapeKind = "box" | "diamond" | "pill" | "card" | "badge";
+
 export interface BoardObject {
   id: string;
   type: "sticky" | "rect" | "ellipse" | "text" | "connector" | "frame";
+  shapeKind?: ShapeKind;
   x: number;
   y: number;
   w: number;
   h: number;
   text: string;
   color?: string;
-  from?: string;
-  to?: string;
+  zIndex?: number;
+  locked?: boolean;
+  hidden?: boolean;
+  fontSize?: "sm" | "md" | "lg";
+  fontSizePx?: number;
+  fontFamily?: "sans" | "serif" | "mono" | "hand";
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
+  align?: "left" | "center" | "right";
+  textColor?: string;
+  strokeColor?: string;
+  strokeWidth?: number;
+  strokeStyle?: "solid" | "dashed" | "none";
+  borderRadius?: number;
+  opacity?: number;
+  rotation?: number;
+  fromId?: string;
+  toId?: string;
+  aiTag?: "cluster-frame" | "summary";
   updatedAt?: number;
 }
 
 export type AiTaskType = "cluster" | "diagram" | "summary";
 
-const THEME_RULES: { label: string; color: string; keywords: string[] }[] = [
-  { label: "Backend & API", color: "#BFDBFE", keywords: ["api", "server", "db", "database", "auth", "redis", "scale", "crdt", "sync", "websocket"] },
-  { label: "Frontend & UX", color: "#FBCFE8", keywords: ["ui", "ux", "design", "canvas", "button", "zoom", "pan", "theme", "color", "layout"] },
-  { label: "Bugs & Risks", color: "#FECACA", keywords: ["bug", "fix", "error", "slow", "issue", "crash", "risk", "block", "fail"] },
-  { label: "Ideas & Growth", color: "#BBF7D0", keywords: ["idea", "growth", "user", "launch", "ai", "feature", "export", "template"] },
-];
-
-export function clusterStickies(objects: BoardObject[]): BoardObject[] {
-  const stickies = objects.filter((o) => o.type === "sticky");
-  if (stickies.length === 0) return [];
-
-  const buckets = new Map<string, { color: string; items: BoardObject[] }>();
-
-  for (const s of stickies) {
-    const lower = (s.text || "").toLowerCase();
-    const match = THEME_RULES.find((r) => r.keywords.some((k) => lower.includes(k)));
-    const label = match ? match.label : "General Notes";
-    const color = match ? match.color : "#FDE68A";
-    if (!buckets.has(label)) buckets.set(label, { color, items: [] });
-    buckets.get(label)!.items.push(s);
-  }
-
-  const updates: BoardObject[] = [];
-  let colIndex = 0;
-
-  for (const [label, group] of buckets.entries()) {
-    const frameX = 80 + colIndex * 460;
-    const frameY = 80;
-    const cols = 2;
-    const rows = Math.max(1, Math.ceil(group.items.length / cols));
-    const frameW = 420;
-    const frameH = 100 + rows * 200;
-
-    updates.push({
-      id: uuidv4(),
-      type: "frame",
-      x: frameX,
-      y: frameY,
-      w: frameW,
-      h: frameH,
-      text: label,
-      color: "#F1F5F9",
-      updatedAt: Date.now(),
-    });
-
-    group.items.forEach((item, idx) => {
-      const r = Math.floor(idx / cols);
-      const c = idx % cols;
-      updates.push({
-        ...item,
-        x: frameX + 20 + c * 195,
-        y: frameY + 60 + r * 195,
-        color: group.color,
-        updatedAt: Date.now(),
-      });
-    });
-
-    colIndex++;
-  }
-
-  return updates;
+export interface AiTaskResult {
+  upsert: BoardObject[];
+  deleteIds: string[];
+  mode: "llm" | "rule";
+  summary: string;
 }
 
-export function textToDiagram(prompt: string): BoardObject[] {
-  const clean = prompt.trim() || "Client -> API Gateway -> Database";
-  // Split on arrows, commas, or "then"
-  const rawSteps = clean
-    .split(/\s*(?:->|→|,|\bthen\b)\s*/i)
-    .map((s) => s.trim())
-    .filter(Boolean);
+interface ThemeRule {
+  label: string;
+  stickyColor: string;
+  frameColor: string;
+  keywords: string[];
+}
 
-  const steps =
-    rawSteps.length >= 2
-      ? rawSteps
-      : [
-          "Client (Browser)",
-          "Load Balancer / Gateway",
-          "App Service",
-          "Cache (Redis)",
-          "Primary Database",
-        ];
+const THEME_RULES: ThemeRule[] = [
+  {
+    label: "Backend & API",
+    stickyColor: "#BFDBFE",
+    frameColor: "#EFF6FF",
+    keywords: [
+      "api", "apis", "server", "backend", "db", "database", "sql", "postgres",
+      "mysql", "auth", "jwt", "rbac", "oauth", "redis", "cache", "scale",
+      "scaling", "crdt", "yjs", "sync", "websocket", "websockets", "ws",
+      "queue", "worker", "render", "deploy", "endpoint", "latency",
+    ],
+  },
+  {
+    label: "Frontend & UX",
+    stickyColor: "#FBCFE8",
+    frameColor: "#FDF2F8",
+    keywords: [
+      "ui", "ux", "design", "canvas", "button", "toolbar", "ribbon", "sidebar",
+      "zoom", "pan", "theme", "dark", "color", "layout", "font", "mobile",
+      "responsive", "vercel", "react", "css", "accessibility", "export",
+    ],
+  },
+  {
+    label: "Bugs & Risks",
+    stickyColor: "#FECACA",
+    frameColor: "#FEF2F2",
+    keywords: [
+      "bug", "bugs", "fix", "error", "errors", "slow", "issue", "issues",
+      "crash", "risk", "risks", "block", "blocked", "blocker", "fail",
+      "failing", "broken", "security", "leak", "outage", "timeout",
+    ],
+  },
+  {
+    label: "Testing & Ops",
+    stickyColor: "#DDD6FE",
+    frameColor: "#F5F3FF",
+    keywords: [
+      "test", "tests", "testing", "ci", "cd", "eval", "monitor", "logging",
+      "logs", "backup", "snapshot", "version", "history", "docs", "readme",
+      "script", "verify",
+    ],
+  },
+  {
+    label: "Ideas & Growth",
+    stickyColor: "#BBF7D0",
+    frameColor: "#ECFDF5",
+    keywords: [
+      "idea", "ideas", "growth", "user", "users", "launch", "ai", "llm",
+      "feature", "features", "template", "templates", "roadmap", "metric",
+      "metrics", "onboarding", "feedback", "demo", "pitch", "collab",
+      "collaboration", "pricing",
+    ],
+  },
+];
 
+const FALLBACK_PALETTE = [
+  { stickyColor: "#BFDBFE", frameColor: "#EFF6FF" },
+  { stickyColor: "#BBF7D0", frameColor: "#ECFDF5" },
+  { stickyColor: "#FBCFE8", frameColor: "#FDF2F8" },
+  { stickyColor: "#DDD6FE", frameColor: "#F5F3FF" },
+  { stickyColor: "#FED7AA", frameColor: "#FFF7ED" },
+  { stickyColor: "#FEF08A", frameColor: "#FEFCE8" },
+];
+
+const DIAGRAM_TEMPLATES: {
+  keywords: string[];
+  steps: { label: string; kind?: ShapeKind }[];
+}[] = [
+  {
+    keywords: ["oauth", "login", "auth", "signin", "sign in", "sso", "jwt"],
+    steps: [
+      { label: "User", kind: "pill" },
+      { label: "Login UI", kind: "card" },
+      { label: "Auth Service", kind: "card" },
+      { label: "Valid Credentials?", kind: "diamond" },
+      { label: "Issue JWT", kind: "card" },
+      { label: "Access Granted", kind: "pill" },
+    ],
+  },
+  {
+    keywords: ["ci", "cd", "pipeline", "deploy", "release", "build"],
+    steps: [
+      { label: "Git Push", kind: "pill" },
+      { label: "Build & Lint", kind: "card" },
+      { label: "Run Tests", kind: "card" },
+      { label: "Tests Pass?", kind: "diamond" },
+      { label: "Deploy Live", kind: "card" },
+      { label: "Monitor Health", kind: "pill" },
+    ],
+  },
+  {
+    keywords: ["checkout", "payment", "order", "cart", "ecommerce", "e-commerce", "shop"],
+    steps: [
+      { label: "Browse Catalog", kind: "pill" },
+      { label: "Add to Cart", kind: "card" },
+      { label: "Checkout", kind: "card" },
+      { label: "Payment Valid?", kind: "diamond" },
+      { label: "Confirm Order", kind: "pill" },
+    ],
+  },
+  {
+    keywords: ["onboarding", "signup", "sign up", "funnel", "registration"],
+    steps: [
+      { label: "Landing Page", kind: "pill" },
+      { label: "Sign Up", kind: "card" },
+      { label: "Verify Email", kind: "card" },
+      { label: "Setup Workspace", kind: "card" },
+      { label: "First Board", kind: "pill" },
+    ],
+  },
+  {
+    keywords: ["ai", "rag", "ml", "llm", "agent", "prompt", "embedding"],
+    steps: [
+      { label: "User Prompt", kind: "pill" },
+      { label: "Load Context", kind: "card" },
+      { label: "AI Processor", kind: "card" },
+      { label: "Valid JSON?", kind: "diamond" },
+      { label: "Commit CRDT", kind: "pill" },
+    ],
+  },
+];
+
+const ACTION_REGEX =
+  /\b(todo|fix|add|build|deploy|need|should|must|review|update|test|blocked|investigate|refactor|ship|implement|remove|clean|verify)\b/i;
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesKeyword(text: string, keyword: string): boolean {
+  const re = new RegExp(`\\b${escapeRegex(keyword)}\\b`, "i");
+  return re.test(text);
+}
+
+function isSummarySticky(o: BoardObject): boolean {
+  return (
+    o.aiTag === "summary" ||
+    (o.type === "sticky" && (o.text || "").trim().startsWith("📋 BOARD SUMMARY"))
+  );
+}
+
+function getBounds(objects: BoardObject[]) {
+  const boxes = objects.filter((o) => o.type !== "connector" && !o.hidden);
+  if (boxes.length === 0) return null;
+  return {
+    minX: Math.min(...boxes.map((o) => o.x)),
+    minY: Math.min(...boxes.map((o) => o.y)),
+    maxX: Math.max(...boxes.map((o) => o.x + o.w)),
+    maxY: Math.max(...boxes.map((o) => o.y + o.h)),
+  };
+}
+
+function extractJson(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) return fenced[1].trim();
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start !== -1 && end > start) return trimmed.slice(start, end + 1);
+  return trimmed;
+}
+
+async function callOptionalLlmJson<T>(
+  systemPrompt: string,
+  userPrompt: string
+): Promise<T | null> {
+  const apiUrl = process.env.LLM_API_URL?.trim();
+  const apiKey = process.env.LLM_API_KEY?.trim();
+  const model = process.env.LLM_MODEL?.trim();
+  if (!apiUrl || !apiKey || !model) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(apiUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.2,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = data?.choices?.[0]?.message?.content;
+    if (!content) return null;
+    return JSON.parse(extractJson(content)) as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function clusterStickies(objects: BoardObject[]): Promise<AiTaskResult> {
+  const stickies = objects.filter(
+    (o) => o.type === "sticky" && !isSummarySticky(o) && !o.hidden
+  );
+  if (stickies.length === 0) {
+    return {
+      upsert: [],
+      deleteIds: [],
+      mode: "rule",
+      summary: "No sticky notes found to cluster.",
+    };
+  }
+
+  const knownLabels = new Set([...THEME_RULES.map((r) => r.label), "General Notes"]);
+  const oldClusterFrameIds = new Set(
+    objects
+      .filter(
+        (o) =>
+          o.type === "frame" &&
+          (o.aiTag === "cluster-frame" || knownLabels.has((o.text || "").trim()))
+      )
+      .map((o) => o.id)
+  );
+
+  // Try optional LLM semantic clustering first
+  let mode: "llm" | "rule" = "rule";
+  let groups: Array<{
+    label: string;
+    stickyColor: string;
+    frameColor: string;
+    items: BoardObject[];
+  }> = [];
+
+  const llmResp = await callOptionalLlmJson<{
+    groups?: Array<{ label?: string; ids?: string[] }>;
+  }>(
+    'You group whiteboard sticky notes into 2-5 concise thematic clusters. Respond strictly with JSON: {"groups":[{"label":"Theme Name","ids":["id1"]}]}',
+    JSON.stringify(stickies.map((s) => ({ id: s.id, text: (s.text || "").slice(0, 200) })))
+  );
+
+  if (Array.isArray(llmResp?.groups) && llmResp.groups.length > 0) {
+    const byId = new Map(stickies.map((s) => [s.id, s]));
+    const assigned = new Set<string>();
+    llmResp.groups.forEach((g, idx) => {
+      const label = (g.label || "").trim();
+      if (!label || !Array.isArray(g.ids)) return;
+      const items: BoardObject[] = [];
+      for (const id of g.ids) {
+        if (!assigned.has(id) && byId.has(id)) {
+          assigned.add(id);
+          items.push(byId.get(id)!);
+        }
+      }
+      if (items.length > 0) {
+        const pal = FALLBACK_PALETTE[idx % FALLBACK_PALETTE.length];
+        groups.push({ label, ...pal, items });
+      }
+    });
+    const leftover = stickies.filter((s) => !assigned.has(s.id));
+    if (leftover.length > 0) {
+      groups.push({
+        label: "General Notes",
+        stickyColor: "#FDE68A",
+        frameColor: "#F8FAFC",
+        items: leftover,
+      });
+    }
+    if (groups.length > 0) mode = "llm";
+  }
+
+  // Deterministic word-boundary clustering fallback
+  if (groups.length === 0) {
+    const buckets = new Map<
+      string,
+      { stickyColor: string; frameColor: string; items: BoardObject[] }
+    >();
+    for (const s of stickies) {
+      const text = s.text || "";
+      const match = THEME_RULES.find((r) =>
+        r.keywords.some((k) => matchesKeyword(text, k))
+      );
+      const label = match ? match.label : "General Notes";
+      const stickyColor = match ? match.stickyColor : "#FDE68A";
+      const frameColor = match ? match.frameColor : "#F8FAFC";
+      if (!buckets.has(label)) {
+        buckets.set(label, { stickyColor, frameColor, items: [] });
+      }
+      buckets.get(label)!.items.push(s);
+    }
+    groups = Array.from(buckets.entries()).map(([label, g]) => ({ label, ...g }));
+  }
+
+  // Place clusters cleanly below any non-cluster, non-sticky content to avoid overlap
+  const otherObjects = objects.filter(
+    (o) =>
+      o.type !== "connector" &&
+      o.type !== "sticky" &&
+      !oldClusterFrameIds.has(o.id) &&
+      !o.hidden
+  );
+  const otherBounds = getBounds(otherObjects);
+  const baseStartX = 80;
+  const baseStartY = otherBounds ? otherBounds.maxY + 80 : 80;
+
+  const upsert: BoardObject[] = [];
+  const maxColsPerRow = 3;
+  const frameW = 440;
+  const frameGapX = 48;
+  const frameGapY = 60;
+  const padX = 30;
+  const headerH = 62;
+  const stickyW = 180;
+  const stickyH = 155;
+  const stickyGap = 20;
+  const colsInside = 2;
+
+  let curY = baseStartY;
+  for (let rowStart = 0; rowStart < groups.length; rowStart += maxColsPerRow) {
+    const rowGroups = groups.slice(rowStart, rowStart + maxColsPerRow);
+    let rowMaxH = 0;
+    rowGroups.forEach((group, colIdx) => {
+      const rowsInside = Math.max(1, Math.ceil(group.items.length / colsInside));
+      const frameH = headerH + rowsInside * stickyH + (rowsInside - 1) * stickyGap + 30;
+      rowMaxH = Math.max(rowMaxH, frameH);
+      const frameX = baseStartX + colIdx * (frameW + frameGapX);
+
+      upsert.push({
+        id: uuidv4(),
+        type: "frame",
+        x: frameX,
+        y: curY,
+        w: frameW,
+        h: frameH,
+        text: group.label,
+        color: group.frameColor,
+        strokeColor: "#94A3B8",
+        strokeStyle: "dashed",
+        strokeWidth: 2,
+        bold: true,
+        align: "left",
+        zIndex: 0,
+        aiTag: "cluster-frame",
+        updatedAt: Date.now(),
+      });
+
+      group.items.forEach((item, idx) => {
+        const r = Math.floor(idx / colsInside);
+        const c = idx % colsInside;
+        upsert.push({
+          ...item,
+          x: frameX + padX + c * (stickyW + stickyGap),
+          y: curY + headerH + r * (stickyH + stickyGap),
+          w: stickyW,
+          h: stickyH,
+          color: group.stickyColor,
+          align: "left",
+          zIndex: 2,
+          updatedAt: Date.now(),
+        });
+      });
+    });
+    curY += rowMaxH + frameGapY;
+  }
+
+  return {
+    upsert,
+    deleteIds: Array.from(oldClusterFrameIds),
+    mode,
+    summary: `Clustered ${stickies.length} sticky notes into ${groups.length} themes (${mode})`,
+  };
+}
+
+interface DiagramSpecNode {
+  label: string;
+  kind?: ShapeKind;
+}
+
+interface DiagramSpecEdge {
+  from: number;
+  to: number;
+  label?: string;
+}
+
+function layoutDiagram(
+  specNodes: DiagramSpecNode[],
+  specEdges: DiagramSpecEdge[],
+  startX: number,
+  startY: number
+): BoardObject[] {
+  const cols = 4;
+  const cellW = 240;
+  const cellH = 165;
+  const nodePalette = ["#DBEAFE", "#DDD6FE", "#FEF08A", "#FBCFE8", "#BBF7D0", "#FED7AA"];
   const created: BoardObject[] = [];
-  const nodes: BoardObject[] = [];
-  const startX = 120;
-  const startY = 220;
-  const gapX = 240;
+  const placedNodes: BoardObject[] = [];
 
-  steps.forEach((label, i) => {
+  specNodes.forEach((n, i) => {
+    const row = Math.floor(i / cols);
+    const colInRow = i % cols;
+    // Serpentine layout keeps row transitions short and clean
+    const col = row % 2 === 0 ? colInRow : cols - 1 - colInRow;
+    const isDecision = n.kind === "diamond" || n.label.trim().endsWith("?");
+    const kind: ShapeKind = isDecision ? "diamond" : n.kind || "card";
+    const w = kind === "diamond" ? 164 : kind === "pill" ? 164 : 186;
+    const h = kind === "diamond" ? 132 : kind === "pill" ? 64 : 88;
+    const x = startX + col * cellW + Math.round((cellW - w) / 2);
+    const y = startY + row * cellH + Math.round((cellH - h) / 2);
+    const color =
+      i === 0
+        ? "#BBF7D0"
+        : i === specNodes.length - 1
+          ? "#DBEAFE"
+          : isDecision
+            ? "#FEF08A"
+            : nodePalette[i % nodePalette.length];
+
     const node: BoardObject = {
       id: uuidv4(),
       type: "rect",
-      x: startX + i * gapX,
-      y: startY,
-      w: 180,
-      h: 90,
-      text: label,
-      color: i === 0 ? "#DBEAFE" : i === steps.length - 1 ? "#DCFCE7" : "#FEF9C3",
+      shapeKind: kind,
+      x,
+      y,
+      w,
+      h,
+      text: n.label.trim(),
+      color,
+      bold: true,
+      align: "center",
+      zIndex: 2,
       updatedAt: Date.now(),
     };
-    nodes.push(node);
+    placedNodes.push(node);
     created.push(node);
   });
 
-  for (let i = 0; i < nodes.length - 1; i++) {
+  for (const edge of specEdges) {
+    const a = placedNodes[edge.from];
+    const b = placedNodes[edge.to];
+    if (!a || !b || a.id === b.id) continue;
+    const ax = a.x + a.w / 2;
+    const ay = a.y + a.h / 2;
+    const bx = b.x + b.w / 2;
+    const by = b.y + b.h / 2;
     created.push({
       id: uuidv4(),
       type: "connector",
-      x: nodes[i].x + nodes[i].w,
-      y: nodes[i].y + nodes[i].h / 2,
-      w: nodes[i + 1].x - (nodes[i].x + nodes[i].w),
-      h: 4,
-      text: "",
-      from: nodes[i].id,
-      to: nodes[i + 1].id,
-      color: "#475569",
+      x: Math.min(ax, bx),
+      y: Math.min(ay, by),
+      w: Math.max(8, Math.abs(bx - ax)),
+      h: Math.max(4, Math.abs(by - ay)),
+      text: (edge.label || "").trim(),
+      fromId: a.id,
+      toId: b.id,
+      strokeColor: "#475569",
+      strokeWidth: 2.5,
+      strokeStyle: "solid",
+      zIndex: 1,
       updatedAt: Date.now(),
     });
   }
@@ -139,41 +520,234 @@ export function textToDiagram(prompt: string): BoardObject[] {
   return created;
 }
 
-export function summarizeBoard(objects: BoardObject[]): BoardObject {
-  const counts: Record<string, number> = {};
-  const notes: string[] = [];
+export async function textToDiagram(
+  prompt: string,
+  existingObjects: BoardObject[] = []
+): Promise<AiTaskResult> {
+  const clean = prompt.trim() || "Client -> API Gateway -> Database";
+  const bounds = getBounds(existingObjects);
+  const startX = 100;
+  const startY = bounds ? bounds.maxY + 90 : 180;
 
-  for (const o of objects) {
-    counts[o.type] = (counts[o.type] || 0) + 1;
-    if (o.text?.trim() && (o.type === "sticky" || o.type === "text")) {
-      notes.push(`• ${o.text.trim()}`);
+  // Explicit arrow/comma/then chains run instantaneously & deterministically
+  const rawSteps = clean
+    .split(/\s*(?:->|→|=>|,|;|\||\n|\bthen\b)\s*/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (rawSteps.length >= 2) {
+    const nodes: DiagramSpecNode[] = rawSteps.slice(0, 12).map((label, idx) => ({
+      label,
+      kind: label.endsWith("?")
+        ? "diamond"
+        : idx === 0 || idx === Math.min(rawSteps.length, 12) - 1
+          ? "pill"
+          : "card",
+    }));
+    const edges: DiagramSpecEdge[] = nodes
+      .slice(0, -1)
+      .map((_, i) => ({ from: i, to: i + 1 }));
+    const created = layoutDiagram(nodes, edges, startX, startY);
+    return {
+      upsert: created,
+      deleteIds: [],
+      mode: "rule",
+      summary: `Generated ${nodes.length}-step diagram (${edges.length} connectors)`,
+    };
+  }
+
+  // Open-ended prompt: try optional LLM first
+  const llmSpec = await callOptionalLlmJson<{
+    nodes?: Array<{ label?: string; kind?: ShapeKind }>;
+    edges?: Array<{ from?: number; to?: number; label?: string }>;
+  }>(
+    'Generate a clear process or architecture flowchart as strict JSON: {"nodes":[{"label":"Short Label","kind":"pill|card|diamond"}],"edges":[{"from":0,"to":1,"label":""}]}. Keep 3-8 concise nodes with 0-based edge indices.',
+    clean
+  );
+
+  if (
+    Array.isArray(llmSpec?.nodes) &&
+    llmSpec.nodes.length >= 2 &&
+    llmSpec.nodes.length <= 12
+  ) {
+    const validNodes: DiagramSpecNode[] = llmSpec.nodes
+      .map((n) => ({
+        label: String(n.label || "").trim().slice(0, 48),
+        kind:
+          n.kind === "pill" || n.kind === "diamond" || n.kind === "card"
+            ? n.kind
+            : "card",
+      }))
+      .filter((n) => n.label.length > 0);
+    if (validNodes.length >= 2) {
+      const validEdges: DiagramSpecEdge[] = Array.isArray(llmSpec.edges)
+        ? llmSpec.edges
+            .filter(
+              (e) =>
+                typeof e.from === "number" &&
+                typeof e.to === "number" &&
+                e.from >= 0 &&
+                e.to >= 0 &&
+                e.from < validNodes.length &&
+                e.to < validNodes.length &&
+                e.from !== e.to
+            )
+            .map((e) => ({
+              from: e.from as number,
+              to: e.to as number,
+              label: typeof e.label === "string" ? e.label.slice(0, 24) : "",
+            }))
+        : [];
+      const edges =
+        validEdges.length > 0
+          ? validEdges
+          : validNodes.slice(0, -1).map((_, i) => ({ from: i, to: i + 1 }));
+      const created = layoutDiagram(validNodes, edges, startX, startY);
+      return {
+        upsert: created,
+        deleteIds: [],
+        mode: "llm",
+        summary: `Generated ${validNodes.length}-node AI diagram (${edges.length} connectors)`,
+      };
     }
   }
 
-  const summaryLines = [
+  // Context-aware deterministic fallback templates
+  const template = DIAGRAM_TEMPLATES.find((t) =>
+    t.keywords.some((k) => matchesKeyword(clean, k))
+  );
+  const fallbackNodes: DiagramSpecNode[] = template
+    ? template.steps
+    : [
+        { label: "Client (Browser)", kind: "pill" },
+        { label: "API Gateway", kind: "card" },
+        { label: "Core Service", kind: "card" },
+        { label: "Redis Cache", kind: "card" },
+        { label: "Primary Database", kind: "pill" },
+      ];
+  const fallbackEdges: DiagramSpecEdge[] = fallbackNodes
+    .slice(0, -1)
+    .map((_, i) => ({ from: i, to: i + 1 }));
+  const created = layoutDiagram(fallbackNodes, fallbackEdges, startX, startY);
+  return {
+    upsert: created,
+    deleteIds: [],
+    mode: "rule",
+    summary: `Generated ${fallbackNodes.length}-step diagram (${fallbackEdges.length} connectors)`,
+  };
+}
+
+export async function summarizeBoard(
+  objects: BoardObject[],
+  commentCount = 0
+): Promise<AiTaskResult> {
+  const previousSummaryIds = objects.filter(isSummarySticky).map((o) => o.id);
+  const contentObjects = objects.filter((o) => !isSummarySticky(o) && !o.hidden);
+
+  const counts: Record<string, number> = {};
+  const uniqueNotes: string[] = [];
+  const seenNotes = new Set<string>();
+
+  for (const o of contentObjects) {
+    counts[o.type] = (counts[o.type] || 0) + 1;
+    const txt = (o.text || "").trim().replace(/\s+/g, " ");
+    if (txt && (o.type === "sticky" || o.type === "text")) {
+      const key = txt.toLowerCase();
+      if (!seenNotes.has(key)) {
+        seenNotes.add(key);
+        uniqueNotes.push(txt);
+      }
+    }
+  }
+
+  const countParts = Object.entries(counts).map(([k, v]) => `${v} ${k}`);
+  if (commentCount > 0) countParts.push(`${commentCount} comments`);
+  const countsLine = countParts.length ? countParts.join(", ") : "empty";
+
+  // Try optional LLM summary first
+  let mode: "llm" | "rule" = "rule";
+  let highlights: string[] = [];
+  let actionItems: string[] = [];
+
+  if (uniqueNotes.length > 0) {
+    const llmSummary = await callOptionalLlmJson<{
+      highlights?: string[];
+      actionItems?: string[];
+    }>(
+      'Summarize whiteboard notes into strict JSON: {"highlights":["short bullet"],"actionItems":["concrete next step"]}. Max 5 highlights and 4 action items.',
+      JSON.stringify({ stats: countsLine, notes: uniqueNotes.slice(0, 25) })
+    );
+    if (
+      Array.isArray(llmSummary?.highlights) &&
+      llmSummary.highlights.length > 0
+    ) {
+      highlights = llmSummary.highlights.slice(0, 6).map((s) => `• ${String(s).trim()}`);
+      actionItems = Array.isArray(llmSummary.actionItems)
+        ? llmSummary.actionItems.slice(0, 5).map((s) => `☐ ${String(s).trim()}`)
+        : [];
+      mode = "llm";
+    }
+  }
+
+  if (highlights.length === 0) {
+    highlights = uniqueNotes.slice(0, 8).map((n) => `• ${n}`);
+    if (uniqueNotes.length > 8) {
+      highlights.push(`• ...and ${uniqueNotes.length - 8} more notes`);
+    }
+    if (highlights.length === 0) {
+      highlights.push("• Add sticky notes to generate highlights.");
+    }
+
+    const detectedActions = uniqueNotes
+      .filter((n) => ACTION_REGEX.test(n))
+      .slice(0, 4)
+      .map((n) => `☐ ${n}`);
+    actionItems =
+      detectedActions.length > 0
+        ? detectedActions
+        : [
+            "☐ Group related items into themes",
+            "☐ Assign owners to top priorities",
+          ];
+  }
+
+  const lines = [
     "📋 BOARD SUMMARY",
-    `Objects: ${objects.length} total (${Object.entries(counts)
-      .map(([k, v]) => `${v} ${k}`)
-      .join(", ") || "empty"})`,
+    `Board: ${contentObjects.length} objects (${countsLine})`,
     "",
     "Key Notes:",
-    ...(notes.slice(0, 6).length ? notes.slice(0, 6) : ["• Add sticky notes to generate highlights."]),
+    ...highlights,
     "",
     "Action Items:",
-    "☐ Group related items into themes",
-    "☐ Assign owners to top priorities",
-    "☐ Review architecture diagram",
+    ...actionItems,
   ];
 
-  return {
+  const bounds = getBounds(contentObjects);
+  const x = bounds ? bounds.maxX + 60 : 100;
+  const y = bounds ? bounds.minY : 100;
+  const h = Math.min(540, Math.max(260, 96 + lines.length * 22));
+
+  const summarySticky: BoardObject = {
     id: uuidv4(),
     type: "sticky",
-    x: 100,
-    y: 100,
-    w: 320,
-    h: 280,
-    text: summaryLines.join("\n"),
+    x,
+    y,
+    w: 350,
+    h,
+    text: lines.join("\n"),
     color: "#E0E7FF",
+    textColor: "#1E1B4B",
+    fontSize: "sm",
+    align: "left",
+    zIndex: 3,
+    aiTag: "summary",
     updatedAt: Date.now(),
+  };
+
+  return {
+    upsert: [summarySticky],
+    deleteIds: previousSummaryIds,
+    mode,
+    summary: `Summary generated (${contentObjects.length} objects analyzed, ${mode})`,
   };
 }
