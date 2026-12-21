@@ -35,6 +35,7 @@ function getOrCreateRoom(boardId: string): BoardRoom {
   if (!room) {
     const doc = new Y.Doc();
     doc.getMap("objects");
+    doc.getMap("comments");
     const clients = new Set<WebSocket>();
     doc.on("update", (update: Uint8Array, origin: unknown) => {
       for (const ws of clients) {
@@ -199,7 +200,6 @@ app.patch(
   }
 );
 
-const server = http.createServer(app);
 // --- M6: ASYNC AI FACILITATOR (lands directly in CRDT so it is synced & undoable) ---
 interface AiJob {
   id: string;
@@ -290,6 +290,8 @@ app.get(
     res.json(job);
   }
 );
+
+const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: "/ws" });
 
 wss.on("connection", (ws, req) => {
@@ -318,8 +320,19 @@ wss.on("connection", (ws, req) => {
   const initialState = Y.encodeStateAsUpdate(room.doc);
   ws.send(Buffer.from(initialState));
 
-  ws.on("message", (data: Buffer) => {
-    // Only owner and editor can mutate CRDT state
+  ws.on("message", (data: Buffer, isBinary: boolean) => {
+    // Ephemeral live cursor / presence updates (JSON text frames)
+    if (!isBinary) {
+      const msg = data.toString();
+      for (const client of room.clients) {
+        if (client !== ws && client.readyState === WebSocket.OPEN) {
+          client.send(msg);
+        }
+      }
+      return;
+    }
+
+    // Only owner and editor can mutate CRDT state (binary Yjs frames)
     if (auth.role !== "owner" && auth.role !== "editor") return;
     Y.applyUpdate(room.doc, new Uint8Array(data), ws);
   });

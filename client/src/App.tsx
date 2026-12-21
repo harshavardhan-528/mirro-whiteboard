@@ -8,6 +8,7 @@ import {
   Circle,
   Type,
   Frame,
+  MessageSquare,
   Undo2,
   Redo2,
   ZoomIn,
@@ -18,10 +19,11 @@ import {
   Layers,
   GitBranch,
   FileText,
+  Check,
 } from "lucide-react";
 
-type Tool = "select" | "sticky" | "rect" | "ellipse" | "text" | "frame";
-type ObjectType = Exclude<Tool, "select"> | "connector";
+type Tool = "select" | "sticky" | "rect" | "ellipse" | "text" | "frame" | "comment";
+type ObjectType = Exclude<Tool, "select" | "comment"> | "connector";
 
 interface BoardObject {
   id: string;
@@ -32,6 +34,26 @@ interface BoardObject {
   h: number;
   text: string;
   color?: string;
+}
+
+interface CommentPin {
+  id: string;
+  x: number;
+  y: number;
+  text: string;
+  author: string;
+  color: string;
+  resolved: boolean;
+  createdAt: number;
+}
+
+interface RemoteCursor {
+  userId: string;
+  name: string;
+  color: string;
+  x: number;
+  y: number;
+  lastSeen: number;
 }
 
 interface AiJobStatus {
@@ -51,15 +73,28 @@ const COLORS: Record<ObjectType, string> = {
   connector: "#475569",
 };
 
+const CURSOR_PALETTE = ["#2563EB", "#DB2777", "#059669", "#D97706", "#7C3AED", "#DC2626"];
+
 export default function App() {
   const [boardId, setBoardId] = useState<string>("");
   const [token, setToken] = useState<string>("");
   const [status, setStatus] = useState<"connecting" | "live" | "offline">("connecting");
   const [objects, setObjects] = useState<BoardObject[]>([]);
+  const [comments, setComments] = useState<CommentPin[]>([]);
+  const [openCommentId, setOpenCommentId] = useState<string | null>(null);
+  const [remoteCursors, setRemoteCursors] = useState<Record<string, RemoteCursor>>({});
+
   const [tool, setTool] = useState<Tool>("select");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
+
+  // Local user identity for live cursors & comments
+  const meRef = useRef<{ userId: string; name: string; color: string }>({
+    userId: crypto.randomUUID().slice(0, 8),
+    name: `User-${Math.floor(100 + Math.random() * 900)}`,
+    color: CURSOR_PALETTE[Math.floor(Math.random() * CURSOR_PALETTE.length)],
+  });
 
   // AI Facilitator UI state
   const [aiOpen, setAiOpen] = useState(false);
@@ -69,6 +104,7 @@ export default function App() {
   const docRef = useRef<Y.Doc | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const undoRef = useRef<Y.UndoManager | null>(null);
+  const lastCursorSentRef = useRef<number>(0);
   const dragRef = useRef<{
     mode: "pan" | "move";
     startX: number;
@@ -103,22 +139,24 @@ export default function App() {
       .catch(() => setStatus("offline"));
   }, []);
 
-  // 2. Connect Yjs CRDT + IndexedDB + WebSocket
+  // 2. Connect Yjs CRDT + IndexedDB + WebSocket (binary CRDT + JSON cursors)
   useEffect(() => {
     if (!boardId || !token) return;
 
     const doc = new Y.Doc();
     docRef.current = doc;
     const yObjects = doc.getMap<BoardObject>("objects");
-    undoRef.current = new Y.UndoManager(yObjects);
+    const yComments = doc.getMap<CommentPin>("comments");
+    undoRef.current = new Y.UndoManager([yObjects, yComments]);
 
     new IndexeddbPersistence(`mirro-${boardId}`, doc);
 
-    const syncFromY = () => {
-      setObjects(Array.from(yObjects.values()));
-    };
-    yObjects.observe(syncFromY);
-    syncFromY();
+    const syncObjects = () => setObjects(Array.from(yObjects.values()));
+    const syncComments = () => setComments(Array.from(yComments.values()));
+    yObjects.observe(syncObjects);
+    yComments.observe(syncComments);
+    syncObjects();
+    syncComments();
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}/ws?boardId=${boardId}&token=${token}`;
@@ -131,6 +169,21 @@ export default function App() {
     ws.onerror = () => setStatus("offline");
 
     ws.onmessage = (event) => {
+      if (typeof event.data === "string") {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "cursor" && msg.userId !== meRef.current.userId) {
+            setRemoteCursors((prev) => ({
+              ...prev,
+              [msg.userId]: { ...msg, lastSeen: Date.now() },
+            }));
+          }
+        } catch {
+          // ignore malformed presence frames
+        }
+        return;
+      }
+
       const update = new Uint8Array(event.data as ArrayBuffer);
       Y.applyUpdate(doc, update, "remote");
     };
@@ -141,7 +194,22 @@ export default function App() {
       }
     });
 
+    // Prune stale cursors after 6 seconds of inactivity
+    const pruneTimer = setInterval(() => {
+      const now = Date.now();
+      setRemoteCursors((prev) => {
+        const next: Record<string, RemoteCursor> = {};
+        let changed = false;
+        for (const [id, c] of Object.entries(prev)) {
+          if (now - c.lastSeen < 6000) next[id] = c;
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }, 2000);
+
     return () => {
+      clearInterval(pruneTimer);
       ws.close();
       doc.destroy();
     };
@@ -219,6 +287,7 @@ export default function App() {
 
     if (tool === "select") {
       setSelectedId(null);
+      setOpenCommentId(null);
       dragRef.current = {
         mode: "pan",
         startX: e.clientX,
@@ -230,6 +299,27 @@ export default function App() {
     }
 
     const pos = toCanvasCoords(e.clientX, e.clientY);
+
+    if (tool === "comment") {
+      const id = crypto.randomUUID();
+      const pin: CommentPin = {
+        id,
+        x: Math.round(pos.x),
+        y: Math.round(pos.y),
+        text: "",
+        author: meRef.current.name,
+        color: meRef.current.color,
+        resolved: false,
+        createdAt: Date.now(),
+      };
+      docRef.current?.transact(() => {
+        docRef.current?.getMap<CommentPin>("comments").set(id, pin);
+      });
+      setOpenCommentId(id);
+      setTool("select");
+      return;
+    }
+
     const id = crypto.randomUUID();
     const newObj: BoardObject = {
       id,
@@ -250,6 +340,21 @@ export default function App() {
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
+    // Broadcast live cursor (throttled to ~25 fps)
+    const now = Date.now();
+    if (wsRef.current?.readyState === WebSocket.OPEN && now - lastCursorSentRef.current > 40) {
+      lastCursorSentRef.current = now;
+      const pos = toCanvasCoords(e.clientX, e.clientY);
+      wsRef.current.send(
+        JSON.stringify({
+          type: "cursor",
+          ...meRef.current,
+          x: Math.round(pos.x),
+          y: Math.round(pos.y),
+        })
+      );
+    }
+
     const drag = dragRef.current;
     if (!drag) return;
 
@@ -285,6 +390,22 @@ export default function App() {
     });
   };
 
+  const updateCommentText = (id: string, text: string) => {
+    const yComments = docRef.current?.getMap<CommentPin>("comments");
+    const current = yComments?.get(id);
+    if (!current || !yComments) return;
+    docRef.current?.transact(() => {
+      yComments.set(id, { ...current, text });
+    });
+  };
+
+  const resolveComment = (id: string) => {
+    docRef.current?.transact(() => {
+      docRef.current?.getMap<CommentPin>("comments").delete(id);
+    });
+    if (openCommentId === id) setOpenCommentId(null);
+  };
+
   const deleteSelected = () => {
     if (!selectedId || !docRef.current) return;
     docRef.current.transact(() => {
@@ -300,14 +421,16 @@ export default function App() {
     { id: "ellipse", icon: <Circle size={18} />, label: "Ellipse" },
     { id: "text", icon: <Type size={18} />, label: "Text" },
     { id: "frame", icon: <Frame size={18} />, label: "Frame" },
+    { id: "comment", icon: <MessageSquare size={18} />, label: "Comment" },
   ];
 
-  // Render frames behind regular shapes/stickies
   const sortedObjects = [...objects].sort((a, b) => {
     if (a.type === "frame" && b.type !== "frame") return -1;
     if (a.type !== "frame" && b.type === "frame") return 1;
     return 0;
   });
+
+  const activePeers = Object.values(remoteCursors);
 
   return (
     <div
@@ -340,6 +463,26 @@ export default function App() {
         >
           {status === "live" ? "● Live CRDT" : "● Connecting/Offline"}
         </span>
+        {/* Presence Avatars */}
+        <div className="flex items-center -space-x-1.5">
+          <div
+            title={`${meRef.current.name} (you)`}
+            className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white ring-2 ring-white"
+            style={{ backgroundColor: meRef.current.color }}
+          >
+            {meRef.current.name.slice(0, 1)}
+          </div>
+          {activePeers.map((p) => (
+            <div
+              key={p.userId}
+              title={p.name}
+              className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white ring-2 ring-white"
+              style={{ backgroundColor: p.color }}
+            >
+              {p.name.slice(0, 1)}
+            </div>
+          ))}
+        </div>
         {boardId && (
           <button
             onClick={() => navigator.clipboard.writeText(window.location.href)}
@@ -548,6 +691,69 @@ export default function App() {
             </div>
           );
         })}
+
+        {/* Anchored Comment Pins */}
+        {comments.map((pin) => (
+          <div
+            key={pin.id}
+            style={{ left: pin.x, top: pin.y }}
+            className="absolute z-30"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <button
+              onClick={() => setOpenCommentId(openCommentId === pin.id ? null : pin.id)}
+              className="w-7 h-7 rounded-full rounded-bl-none flex items-center justify-center text-white shadow-md ring-2 ring-white hover:scale-110 transition"
+              style={{ backgroundColor: pin.color }}
+              title={`Comment by ${pin.author}`}
+            >
+              <MessageSquare size={13} />
+            </button>
+            {openCommentId === pin.id && (
+              <div className="mt-1 w-60 bg-white rounded-xl shadow-xl border border-slate-200 p-2.5 flex flex-col gap-2">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                  <span>{pin.author}</span>
+                  <button
+                    onClick={() => resolveComment(pin.id)}
+                    className="flex items-center gap-1 text-emerald-600 hover:underline"
+                    title="Resolve comment"
+                  >
+                    <Check size={12} /> Resolve
+                  </button>
+                </div>
+                <textarea
+                  autoFocus
+                  value={pin.text}
+                  onChange={(e) => updateCommentText(pin.id, e.target.value)}
+                  placeholder="Write a comment..."
+                  rows={3}
+                  className="w-full text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded-lg p-1.5 outline-none focus:ring-2 focus:ring-blue-500 resize-none"
+                />
+              </div>
+            )}
+          </div>
+        ))}
+
+        {/* Live Remote Cursors */}
+        {activePeers.map((c) => (
+          <div
+            key={c.userId}
+            style={{ left: c.x, top: c.y }}
+            className="absolute z-40 pointer-events-none transition-all duration-75"
+          >
+            <MousePointer2
+              size={18}
+              fill={c.color}
+              color="#FFFFFF"
+              className="-ml-0.5 -mt-0.5 drop-shadow"
+            />
+            <span
+              className="ml-3 -mt-1 inline-block px-1.5 py-0.5 rounded-full text-[10px] font-semibold text-white whitespace-nowrap shadow"
+              style={{ backgroundColor: c.color }}
+            >
+              {c.name}
+            </span>
+          </div>
+        ))}
       </div>
     </div>
   );
