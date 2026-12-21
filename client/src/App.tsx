@@ -22,6 +22,7 @@ import {
   Check,
 } from "lucide-react";
 
+type Role = "owner" | "editor" | "commenter" | "viewer";
 type Tool = "select" | "sticky" | "rect" | "ellipse" | "text" | "frame" | "comment";
 type ObjectType = Exclude<Tool, "select" | "comment"> | "connector";
 
@@ -75,9 +76,23 @@ const COLORS: Record<ObjectType, string> = {
 
 const CURSOR_PALETTE = ["#2563EB", "#DB2777", "#059669", "#D97706", "#7C3AED", "#DC2626"];
 
+function getRoleFromToken(jwtToken: string): Role {
+  try {
+    const payload = JSON.parse(atob(jwtToken.split(".")[1]));
+    if (["owner", "editor", "commenter", "viewer"].includes(payload.role)) {
+      return payload.role as Role;
+    }
+  } catch {
+    // ignore malformed token
+  }
+  return "owner";
+}
+
 export default function App() {
   const [boardId, setBoardId] = useState<string>("");
   const [token, setToken] = useState<string>("");
+  const [role, setRole] = useState<Role>("owner");
+  const [roleTokens, setRoleTokens] = useState<Partial<Record<Role, string>>>({});
   const [status, setStatus] = useState<"connecting" | "live" | "offline">("connecting");
   const [objects, setObjects] = useState<BoardObject[]>([]);
   const [comments, setComments] = useState<CommentPin[]>([]);
@@ -114,6 +129,9 @@ export default function App() {
     objId?: string;
   } | null>(null);
 
+  const canEdit = role === "owner" || role === "editor";
+  const canComment = role === "owner" || role === "editor" || role === "commenter";
+
   // 1. Initialize or join a board session
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -123,14 +141,31 @@ export default function App() {
     if (existingBoard && existingToken) {
       setBoardId(existingBoard);
       setToken(existingToken);
+      setRole(getRoleFromToken(existingToken));
+      try {
+        const cached = sessionStorage.getItem(`mirro-tokens-${existingBoard}`);
+        if (cached) setRoleTokens(JSON.parse(cached));
+      } catch {
+        // ignore storage errors
+      }
       return;
     }
 
     fetch("/api/eval/session", { method: "POST" })
       .then((res) => res.json())
       .then((data) => {
+        const tokensMap: Record<Role, string> = {
+          owner: data.owner_token,
+          editor: data.editor_token,
+          commenter: data.commenter_token,
+          viewer: data.viewer_token,
+        };
         setBoardId(data.board_id);
+        setRoleTokens(tokensMap);
         setToken(data.owner_token);
+        setRole("owner");
+        sessionStorage.setItem(`mirro-tokens-${data.board_id}`, JSON.stringify(tokensMap));
+
         const url = new URL(window.location.href);
         url.searchParams.set("board", data.board_id);
         url.searchParams.set("token", data.owner_token);
@@ -138,6 +173,21 @@ export default function App() {
       })
       .catch(() => setStatus("offline"));
   }, []);
+
+  const switchRole = (nextRole: Role) => {
+    const nextToken = roleTokens[nextRole];
+    if (!nextToken) return;
+    setRole(nextRole);
+    setToken(nextToken);
+    setTool("select");
+    setSelectedId(null);
+    if (nextRole !== "owner" && nextRole !== "editor") {
+      setAiOpen(false);
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set("token", nextToken);
+    window.history.replaceState({}, "", url.toString());
+  };
 
   // 2. Connect Yjs CRDT + IndexedDB + WebSocket (binary CRDT + JSON cursors)
   useEffect(() => {
@@ -217,7 +267,7 @@ export default function App() {
 
   // 3. Trigger async AI Facilitator job & poll progress
   const runAiTask = async (task: "cluster" | "diagram" | "summary") => {
-    if (!boardId || !token) return;
+    if (!boardId || !token || !canEdit) return;
     setAiJob({
       id: "pending",
       task,
@@ -301,6 +351,7 @@ export default function App() {
     const pos = toCanvasCoords(e.clientX, e.clientY);
 
     if (tool === "comment") {
+      if (!canComment) return;
       const id = crypto.randomUUID();
       const pin: CommentPin = {
         id,
@@ -319,6 +370,8 @@ export default function App() {
       setTool("select");
       return;
     }
+
+    if (!canEdit) return;
 
     const id = crypto.randomUUID();
     const newObj: BoardObject = {
@@ -363,7 +416,7 @@ export default function App() {
         x: drag.origX + (e.clientX - drag.startX),
         y: drag.origY + (e.clientY - drag.startY),
       });
-    } else if (drag.mode === "move" && drag.objId && docRef.current) {
+    } else if (drag.mode === "move" && drag.objId && docRef.current && canEdit) {
       const yObjects = docRef.current.getMap<BoardObject>("objects");
       const current = yObjects.get(drag.objId);
       if (!current) return;
@@ -382,6 +435,7 @@ export default function App() {
   };
 
   const updateText = (id: string, text: string) => {
+    if (!canEdit) return;
     const yObjects = docRef.current?.getMap<BoardObject>("objects");
     const current = yObjects?.get(id);
     if (!current || !yObjects) return;
@@ -391,6 +445,7 @@ export default function App() {
   };
 
   const updateCommentText = (id: string, text: string) => {
+    if (!canComment) return;
     const yComments = docRef.current?.getMap<CommentPin>("comments");
     const current = yComments?.get(id);
     if (!current || !yComments) return;
@@ -400,6 +455,7 @@ export default function App() {
   };
 
   const resolveComment = (id: string) => {
+    if (!canComment) return;
     docRef.current?.transact(() => {
       docRef.current?.getMap<CommentPin>("comments").delete(id);
     });
@@ -407,21 +463,21 @@ export default function App() {
   };
 
   const deleteSelected = () => {
-    if (!selectedId || !docRef.current) return;
+    if (!selectedId || !docRef.current || !canEdit) return;
     docRef.current.transact(() => {
       docRef.current?.getMap<BoardObject>("objects").delete(selectedId);
     });
     setSelectedId(null);
   };
 
-  const tools: { id: Tool; icon: React.ReactNode; label: string }[] = [
-    { id: "select", icon: <MousePointer2 size={18} />, label: "Select" },
-    { id: "sticky", icon: <StickyNote size={18} />, label: "Sticky" },
-    { id: "rect", icon: <Square size={18} />, label: "Rect" },
-    { id: "ellipse", icon: <Circle size={18} />, label: "Ellipse" },
-    { id: "text", icon: <Type size={18} />, label: "Text" },
-    { id: "frame", icon: <Frame size={18} />, label: "Frame" },
-    { id: "comment", icon: <MessageSquare size={18} />, label: "Comment" },
+  const tools: { id: Tool; icon: React.ReactNode; label: string; enabled: boolean }[] = [
+    { id: "select", icon: <MousePointer2 size={18} />, label: "Select", enabled: true },
+    { id: "sticky", icon: <StickyNote size={18} />, label: "Sticky", enabled: canEdit },
+    { id: "rect", icon: <Square size={18} />, label: "Rect", enabled: canEdit },
+    { id: "ellipse", icon: <Circle size={18} />, label: "Ellipse", enabled: canEdit },
+    { id: "text", icon: <Type size={18} />, label: "Text", enabled: canEdit },
+    { id: "frame", icon: <Frame size={18} />, label: "Frame", enabled: canEdit },
+    { id: "comment", icon: <MessageSquare size={18} />, label: "Comment", enabled: canComment },
   ];
 
   const sortedObjects = [...objects].sort((a, b) => {
@@ -466,7 +522,7 @@ export default function App() {
         {/* Presence Avatars */}
         <div className="flex items-center -space-x-1.5">
           <div
-            title={`${meRef.current.name} (you)`}
+            title={`${meRef.current.name} (you - ${role})`}
             className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white ring-2 ring-white"
             style={{ backgroundColor: meRef.current.color }}
           >
@@ -483,6 +539,24 @@ export default function App() {
             </div>
           ))}
         </div>
+        {/* Role Switcher / RBAC Demo Bar */}
+        {Object.keys(roleTokens).length > 0 && (
+          <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
+            {(["owner", "editor", "commenter", "viewer"] as Role[]).map((r) => (
+              <button
+                key={r}
+                onClick={() => switchRole(r)}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium capitalize transition ${
+                  role === r
+                    ? "bg-white text-slate-900 shadow-sm"
+                    : "text-slate-500 hover:text-slate-800"
+                }`}
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+        )}
         {boardId && (
           <button
             onClick={() => navigator.clipboard.writeText(window.location.href)}
@@ -496,14 +570,16 @@ export default function App() {
       {/* Top-Right AI Facilitator Button */}
       <button
         onClick={() => setAiOpen((v) => !v)}
-        className="fixed top-4 right-4 z-30 flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl shadow-lg font-medium text-sm transition"
+        disabled={!canEdit}
+        title={!canEdit ? "Only owner and editor can run AI actions" : "Open AI Facilitator"}
+        className="fixed top-4 right-4 z-30 flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl shadow-lg font-medium text-sm transition disabled:opacity-40 disabled:cursor-not-allowed"
       >
         <Sparkles size={16} />
         AI Facilitator
       </button>
 
       {/* AI Facilitator Panel */}
-      {aiOpen && (
+      {aiOpen && canEdit && (
         <div className="fixed top-16 right-4 z-30 w-80 bg-white rounded-2xl shadow-2xl border border-slate-200 p-4 flex flex-col gap-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 font-semibold text-slate-800">
@@ -577,9 +653,10 @@ export default function App() {
         {tools.map((t) => (
           <button
             key={t.id}
-            title={t.label}
+            title={t.enabled ? t.label : `${t.label} (disabled for ${role})`}
+            disabled={!t.enabled}
             onClick={() => setTool(t.id)}
-            className={`p-2.5 rounded-lg transition ${
+            className={`p-2.5 rounded-lg transition disabled:opacity-30 disabled:cursor-not-allowed ${
               tool === t.id
                 ? "bg-blue-600 text-white"
                 : "text-slate-700 hover:bg-slate-100"
@@ -591,19 +668,21 @@ export default function App() {
         <div className="h-px bg-slate-200 my-1" />
         <button
           title="Undo"
+          disabled={!canEdit}
           onClick={() => undoRef.current?.undo()}
-          className="p-2.5 rounded-lg text-slate-700 hover:bg-slate-100"
+          className="p-2.5 rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-30 disabled:cursor-not-allowed"
         >
           <Undo2 size={18} />
         </button>
         <button
           title="Redo"
+          disabled={!canEdit}
           onClick={() => undoRef.current?.redo()}
-          className="p-2.5 rounded-lg text-slate-700 hover:bg-slate-100"
+          className="p-2.5 rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-30 disabled:cursor-not-allowed"
         >
           <Redo2 size={18} />
         </button>
-        {selectedId && (
+        {selectedId && canEdit && (
           <button
             title="Delete Selected"
             onClick={deleteSelected}
@@ -654,6 +733,7 @@ export default function App() {
               key={obj.id}
               onMouseDown={(e) => {
                 e.stopPropagation();
+                if (!canEdit) return;
                 setSelectedId(obj.id);
                 dragRef.current = {
                   mode: "move",
@@ -672,7 +752,9 @@ export default function App() {
                 backgroundColor: obj.color || COLORS[obj.type],
                 borderRadius: obj.type === "ellipse" ? "9999px" : "8px",
               }}
-              className={`absolute p-3 flex shadow-sm cursor-move ${
+              className={`absolute p-3 flex shadow-sm ${
+                canEdit ? "cursor-move" : "cursor-default"
+              } ${
                 obj.type === "frame"
                   ? "items-start justify-start border-2 border-dashed border-slate-400"
                   : "items-center justify-center border border-slate-300/80"
@@ -680,6 +762,7 @@ export default function App() {
             >
               <textarea
                 value={obj.text}
+                readOnly={!canEdit}
                 onChange={(e) => updateText(obj.id, e.target.value)}
                 onMouseDown={(e) => e.stopPropagation()}
                 className={`w-full h-full bg-transparent resize-none outline-none text-slate-800 ${
@@ -712,19 +795,22 @@ export default function App() {
               <div className="mt-1 w-60 bg-white rounded-xl shadow-xl border border-slate-200 p-2.5 flex flex-col gap-2">
                 <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
                   <span>{pin.author}</span>
-                  <button
-                    onClick={() => resolveComment(pin.id)}
-                    className="flex items-center gap-1 text-emerald-600 hover:underline"
-                    title="Resolve comment"
-                  >
-                    <Check size={12} /> Resolve
-                  </button>
+                  {canComment && (
+                    <button
+                      onClick={() => resolveComment(pin.id)}
+                      className="flex items-center gap-1 text-emerald-600 hover:underline"
+                      title="Resolve comment"
+                    >
+                      <Check size={12} /> Resolve
+                    </button>
+                  )}
                 </div>
                 <textarea
-                  autoFocus
+                  autoFocus={canComment}
+                  readOnly={!canComment}
                   value={pin.text}
                   onChange={(e) => updateCommentText(pin.id, e.target.value)}
-                  placeholder="Write a comment..."
+                  placeholder={canComment ? "Write a comment..." : "Read-only"}
                   rows={3}
                   className="w-full text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded-lg p-1.5 outline-none focus:ring-2 focus:ring-blue-500 resize-none"
                 />
