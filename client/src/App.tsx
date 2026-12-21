@@ -103,6 +103,9 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
+  const [snapToGrid, setSnapToGrid] = useState(true);
+
+  const snap = (v: number) => (snapToGrid ? Math.round(v / 20) * 20 : Math.round(v));
 
   // Local user identity for live cursors & comments
   const meRef = useRef<{ userId: string; name: string; color: string }>({
@@ -377,8 +380,8 @@ export default function App() {
     const newObj: BoardObject = {
       id,
       type: tool,
-      x: Math.round(pos.x),
-      y: Math.round(pos.y),
+      x: snap(pos.x),
+      y: snap(pos.y),
       w: tool === "frame" ? 400 : tool === "sticky" ? 180 : 160,
       h: tool === "frame" ? 300 : tool === "sticky" ? 180 : 100,
       text: tool === "sticky" ? "New note" : tool === "text" ? "Text" : tool === "frame" ? "Frame" : "",
@@ -423,8 +426,8 @@ export default function App() {
       docRef.current.transact(() => {
         yObjects.set(drag.objId!, {
           ...current,
-          x: Math.round(drag.origX + (e.clientX - drag.startX) / zoom),
-          y: Math.round(drag.origY + (e.clientY - drag.startY) / zoom),
+          x: snap(drag.origX + (e.clientX - drag.startX) / zoom),
+          y: snap(drag.origY + (e.clientY - drag.startY) / zoom),
         });
       });
     }
@@ -470,14 +473,77 @@ export default function App() {
     setSelectedId(null);
   };
 
+  const exportBoardJson = () => {
+    const payload = {
+      boardId,
+      exportedAt: new Date().toISOString(),
+      objects,
+      comments,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `mirro-${boardId || "board"}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT")) return;
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+        if (!canEdit) return;
+        e.preventDefault();
+        if (e.shiftKey) undoRef.current?.redo();
+        else undoRef.current?.undo();
+        return;
+      }
+
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedId && canEdit) {
+        e.preventDefault();
+        deleteSelected();
+        return;
+      }
+
+      if (e.key === "Escape") {
+        setTool("select");
+        setSelectedId(null);
+        setOpenCommentId(null);
+        return;
+      }
+
+      const keyMap: Record<string, Tool> = {
+        v: "select",
+        s: "sticky",
+        r: "rect",
+        o: "ellipse",
+        t: "text",
+        f: "frame",
+        c: "comment",
+      };
+      const next = keyMap[e.key.toLowerCase()];
+      if (!next) return;
+      if (next === "comment" && !canComment) return;
+      if (next !== "select" && next !== "comment" && !canEdit) return;
+      setTool(next);
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [canEdit, canComment, selectedId]);
+
   const tools: { id: Tool; icon: React.ReactNode; label: string; enabled: boolean }[] = [
-    { id: "select", icon: <MousePointer2 size={18} />, label: "Select", enabled: true },
-    { id: "sticky", icon: <StickyNote size={18} />, label: "Sticky", enabled: canEdit },
-    { id: "rect", icon: <Square size={18} />, label: "Rect", enabled: canEdit },
-    { id: "ellipse", icon: <Circle size={18} />, label: "Ellipse", enabled: canEdit },
-    { id: "text", icon: <Type size={18} />, label: "Text", enabled: canEdit },
-    { id: "frame", icon: <Frame size={18} />, label: "Frame", enabled: canEdit },
-    { id: "comment", icon: <MessageSquare size={18} />, label: "Comment", enabled: canComment },
+    { id: "select", icon: <MousePointer2 size={18} />, label: "Select (V)", enabled: true },
+    { id: "sticky", icon: <StickyNote size={18} />, label: "Sticky (S)", enabled: canEdit },
+    { id: "rect", icon: <Square size={18} />, label: "Rect (R)", enabled: canEdit },
+    { id: "ellipse", icon: <Circle size={18} />, label: "Ellipse (O)", enabled: canEdit },
+    { id: "text", icon: <Type size={18} />, label: "Text (T)", enabled: canEdit },
+    { id: "frame", icon: <Frame size={18} />, label: "Frame (F)", enabled: canEdit },
+    { id: "comment", icon: <MessageSquare size={18} />, label: "Comment (C)", enabled: canComment },
   ];
 
   const sortedObjects = [...objects].sort((a, b) => {
@@ -566,6 +632,13 @@ export default function App() {
           </button>
         )}
       </div>
+
+      {/* Offline Reconnect Banner */}
+      {status === "offline" && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-30 bg-amber-50 border border-amber-300 text-amber-800 px-4 py-1.5 rounded-full shadow text-xs font-medium">
+          Working offline — changes are saved locally in IndexedDB and will sync on reconnect.
+        </div>
+      )}
 
       {/* Top-Right AI Facilitator Button */}
       <button
@@ -667,7 +740,7 @@ export default function App() {
         ))}
         <div className="h-px bg-slate-200 my-1" />
         <button
-          title="Undo"
+          title="Undo (Ctrl+Z)"
           disabled={!canEdit}
           onClick={() => undoRef.current?.undo()}
           className="p-2.5 rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-30 disabled:cursor-not-allowed"
@@ -675,7 +748,7 @@ export default function App() {
           <Undo2 size={18} />
         </button>
         <button
-          title="Redo"
+          title="Redo (Ctrl+Shift+Z)"
           disabled={!canEdit}
           onClick={() => undoRef.current?.redo()}
           className="p-2.5 rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-30 disabled:cursor-not-allowed"
@@ -684,7 +757,7 @@ export default function App() {
         </button>
         {selectedId && canEdit && (
           <button
-            title="Delete Selected"
+            title="Delete Selected (Del)"
             onClick={deleteSelected}
             className="p-2.5 rounded-lg text-red-600 hover:bg-red-50"
           >
@@ -693,7 +766,7 @@ export default function App() {
         )}
       </div>
 
-      {/* Bottom Zoom Controls */}
+      {/* Bottom Zoom Controls + Grid Snap & Export */}
       <div className="fixed bottom-4 right-4 z-20 flex items-center gap-2 bg-white px-3 py-1.5 rounded-xl shadow border border-slate-200 text-sm text-slate-700">
         <button onClick={() => setZoom((z) => Math.max(0.25, z - 0.1))}>
           <ZoomOut size={16} />
@@ -701,6 +774,23 @@ export default function App() {
         <span className="w-12 text-center font-medium">{Math.round(zoom * 100)}%</span>
         <button onClick={() => setZoom((z) => Math.min(3, z + 0.1))}>
           <ZoomIn size={16} />
+        </button>
+        <div className="h-4 w-px bg-slate-200 mx-1" />
+        <button
+          onClick={() => setSnapToGrid((v) => !v)}
+          className={`px-2 py-0.5 rounded-md text-xs font-medium transition ${
+            snapToGrid ? "bg-blue-100 text-blue-700" : "text-slate-500 hover:bg-slate-100"
+          }`}
+          title="Toggle 20px snap-to-grid"
+        >
+          Grid {snapToGrid ? "ON" : "OFF"}
+        </button>
+        <button
+          onClick={exportBoardJson}
+          className="px-2 py-0.5 rounded-md text-xs font-medium text-slate-600 hover:bg-slate-100 transition"
+          title="Export board as JSON"
+        >
+          Export
         </button>
       </div>
 
