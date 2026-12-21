@@ -3,14 +3,7 @@ import * as Y from "yjs";
 import { IndexeddbPersistence } from "y-indexeddb";
 import {
   MousePointer2,
-  StickyNote,
-  Square,
-  Circle,
-  Type,
-  Frame,
   MessageSquare,
-  Undo2,
-  Redo2,
   ZoomIn,
   ZoomOut,
   Trash2,
@@ -29,160 +22,117 @@ import {
   ArrowDown,
   Maximize2,
   Download,
-  Grid,
-  Bold,
-  AlignLeft,
-  AlignCenter,
-  LayoutTemplate,
   Wand2,
   Send,
-  MoveRight,
   History,
   Bell,
+  Play,
+  RotateCw,
+  EyeOff,
+  Clipboard,
+  Plus,
 } from "lucide-react";
+import StudioRibbon, { type AlignMode } from "./components/StudioRibbon";
+import StudioSidebar from "./components/StudioSidebar";
+import {
+  type AiJobStatus,
+  type AiLogEntry,
+  type AlignGuide,
+  type BoardObject,
+  COLORS,
+  CURSOR_PALETTE,
+  type CommentPin,
+  type MentionNotification,
+  type RemoteCursor,
+  type ResizeHandle,
+  type Role,
+  type Side,
+  type SidebarTab,
+  type Tool,
+  type VersionMeta,
+  buildBoardSvg,
+  buildTemplateItems,
+  computeAlignGuides,
+  getEdgeAnchor,
+  getRoleFromToken,
+  getSideAnchor,
+  resolveFontFamilyCss,
+  resolveFontSize,
+  resolveRadius,
+  resolveStrokeStyle,
+  resolveStrokeWidth,
+  resolveTextColor,
+} from "./types";
 
-type Role = "owner" | "editor" | "commenter" | "viewer";
-type Tool = "select" | "sticky" | "rect" | "ellipse" | "text" | "frame" | "comment" | "arrow";
-type ObjectType = "sticky" | "rect" | "ellipse" | "text" | "frame" | "connector";
-type ResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
-
-interface BoardObject {
-  id: string;
-  type: ObjectType;
+interface ContextMenuState {
   x: number;
   y: number;
-  w: number;
-  h: number;
-  text: string;
-  color?: string;
-  zIndex?: number;
-  locked?: boolean;
-  fontSize?: "sm" | "md" | "lg";
-  bold?: boolean;
-  align?: "left" | "center";
-  fromId?: string;
-  toId?: string;
+  targetId: string | null;
 }
 
-interface CommentPin {
-  id: string;
-  x: number;
-  y: number;
-  text: string;
-  author: string;
-  color: string;
-  resolved: boolean;
-  createdAt: number;
-}
-
-interface VersionMeta {
-  id: string;
-  label: string;
-  createdAt: number;
-  objectCount: number;
-}
-
-interface MentionNotification {
-  id: string;
-  commentId: string;
-  author: string;
-  text: string;
-  time: string;
-  read: boolean;
-}
-
-interface RemoteCursor {
-  userId: string;
-  name: string;
-  color: string;
-  x: number;
-  y: number;
-  lastSeen: number;
-}
-
-interface AiJobStatus {
-  id: string;
-  task: "cluster" | "diagram" | "summary";
-  status: "queued" | "running" | "done" | "error";
-  progress: number;
-  message: string;
-}
-
-interface AiLogEntry {
-  id: string;
-  time: string;
-  text: string;
-  kind: "info" | "done" | "error";
-}
-
-const COLORS: Record<ObjectType, string> = {
-  sticky: "#FEF08A",
-  rect: "#BFDBFE",
-  ellipse: "#BBF7D0",
-  text: "transparent",
-  frame: "#F1F5F9",
-  connector: "#475569",
-};
-
-const SWATCHES = ["#FEF08A", "#BFDBFE", "#BBF7D0", "#FBCFE8", "#DDD6FE", "#FED7AA", "#F1F5F9"];
-const CURSOR_PALETTE = ["#2563EB", "#DB2777", "#059669", "#D97706", "#7C3AED", "#DC2626"];
-
-function getRoleFromToken(jwtToken: string): Role {
-  try {
-    const payload = JSON.parse(atob(jwtToken.split(".")[1]));
-    if (["owner", "editor", "commenter", "viewer"].includes(payload.role)) {
-      return payload.role as Role;
-    }
-  } catch {
-    // ignore malformed token
-  }
-  return "owner";
-}
-
-function getEdgeAnchor(obj: BoardObject, targetX: number, targetY: number) {
-  const cx = obj.x + obj.w / 2;
-  const cy = obj.y + obj.h / 2;
-  const dx = targetX - cx;
-  const dy = targetY - cy;
-  if (Math.abs(dx) * obj.h > Math.abs(dy) * obj.w) {
-    return dx >= 0 ? { x: obj.x + obj.w, y: cy } : { x: obj.x, y: cy };
-  }
-  return dy >= 0 ? { x: cx, y: obj.y + obj.h } : { x: cx, y: obj.y };
+interface DragState {
+  mode: "pan" | "move" | "resize" | "marquee" | "rotate" | "arrow";
+  startX: number;
+  startY: number;
+  origPanX?: number;
+  origPanY?: number;
+  moveSnapshot?: Record<string, { x: number; y: number; w: number; h: number }>;
+  marqueeStart?: { x: number; y: number };
+  resizeTarget?: {
+    id: string;
+    handle: ResizeHandle;
+    origW: number;
+    origH: number;
+    origCX: number;
+    origCY: number;
+    origRot: number;
+  };
+  rotateTarget?: { id: string; cx: number; cy: number };
+  arrowFromId?: string;
 }
 
 export default function App() {
-  const [boardId, setBoardId] = useState<string>("");
-  const [boardTitle, setBoardTitle] = useState<string>("System Architecture Studio");
-  const [token, setToken] = useState<string>("");
+  const [boardId, setBoardId] = useState("");
+  const [boardTitle, setBoardTitle] = useState("System Architecture Studio");
+  const [token, setToken] = useState("");
   const [role, setRole] = useState<Role>("owner");
   const [roleTokens, setRoleTokens] = useState<Partial<Record<Role, string>>>({});
   const [status, setStatus] = useState<"connecting" | "live" | "offline">("connecting");
+
   const [objects, setObjects] = useState<BoardObject[]>([]);
   const [comments, setComments] = useState<CommentPin[]>([]);
   const [openCommentId, setOpenCommentId] = useState<string | null>(null);
   const [remoteCursors, setRemoteCursors] = useState<Record<string, RemoteCursor>>({});
 
+  // Canvas & Studio UI State
   const [tool, setTool] = useState<Tool>("select");
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>("elements");
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [arrowStartId, setArrowStartId] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const [presentMode, setPresentMode] = useState(false);
+
+  const [pan, setPan] = useState({ x: 300, y: 120 });
   const [zoom, setZoom] = useState(1);
   const [snapToGrid, setSnapToGrid] = useState(true);
   const [darkMode, setDarkMode] = useState(false);
 
+  // Interactive feedback overlays
+  const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [guides, setGuides] = useState<AlignGuide[]>([]);
+  const [arrowPreview, setArrowPreview] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+
   // Modals & Drawers
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState("");
-  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [versions, setVersions] = useState<VersionMeta[]>([]);
   const [versionName, setVersionName] = useState("");
-  const lastSavedCountRef = useRef<number>(0);
-
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState<MentionNotification[]>([]);
-  const seenMentionsRef = useRef<Set<string>>(new Set());
 
   const [aiOpen, setAiOpen] = useState(false);
   const [aiPrompt, setAiPrompt] = useState("Client -> API Gateway -> Redis -> PostgreSQL");
@@ -191,9 +141,7 @@ export default function App() {
     { id: "init", time: "Ready", text: "AI Facilitator connected to Yjs CRDT transaction queue.", kind: "info" },
   ]);
 
-  const snap = (v: number) => (snapToGrid ? Math.round(v / 20) * 20 : Math.round(v));
-
-  const meRef = useRef<{ userId: string; name: string; color: string }>({
+  const meRef = useRef({
     userId: crypto.randomUUID().slice(0, 8),
     name: `User-${Math.floor(100 + Math.random() * 900)}`,
     color: CURSOR_PALETTE[Math.floor(Math.random() * CURSOR_PALETTE.length)],
@@ -202,44 +150,61 @@ export default function App() {
   const docRef = useRef<Y.Doc | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const undoRef = useRef<Y.UndoManager | null>(null);
-  const lastCursorSentRef = useRef<number>(0);
-  const dragRef = useRef<{
-    mode: "pan" | "move" | "resize";
-    startX: number;
-    startY: number;
-    origX: number;
-    origY: number;
-    origW?: number;
-    origH?: number;
-    handle?: ResizeHandle;
-    objId?: string;
-  } | null>(null);
+  const dragRef = useRef<DragState | null>(null);
+  const clipboardRef = useRef<BoardObject[]>([]);
+  const lastCursorSentRef = useRef(0);
+  const lastSavedCountRef = useRef(0);
+  const seenMentionsRef = useRef<Set<string>>(new Set());
 
   const canEdit = role === "owner" || role === "editor";
   const canComment = role === "owner" || role === "editor" || role === "commenter";
+  const snap = (v: number) => (snapToGrid ? Math.round(v / 20) * 20 : Math.round(v));
 
-  const selectedObj = useMemo(
-    () => objects.find((o) => o.id === selectedId) || null,
-    [objects, selectedId]
+  const nodesById = useMemo(() => {
+    const map = new Map<string, BoardObject>();
+    objects.forEach((o) => map.set(o.id, o));
+    return map;
+  }, [objects]);
+
+  const selectedObjs = useMemo(
+    () => objects.filter((o) => selectedIds.includes(o.id)),
+    [objects, selectedIds]
   );
+
+  const visibleFrames = useMemo(
+    () => objects.filter((o) => o.type === "frame" && !o.hidden).sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0)),
+    [objects]
+  );
+
+  const visibleNodes = useMemo(
+    () =>
+      objects
+        .filter((o) => o.type !== "connector" && o.type !== "frame" && !o.hidden)
+        .sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0)),
+    [objects]
+  );
+
+  const visibleConnectors = useMemo(
+    () => objects.filter((o) => o.type === "connector" && !o.hidden),
+    [objects]
+  );
+
+  const allVisibleBoxes = useMemo(() => [...visibleFrames, ...visibleNodes], [visibleFrames, visibleNodes]);
 
   const pushAiLog = (text: string, kind: "info" | "done" | "error" = "info") => {
     const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
     setAiLogs((prev) => [{ id: crypto.randomUUID(), time, text, kind }, ...prev].slice(0, 12));
   };
 
-  // M4: Auto-save a server snapshot every 2 minutes if the board changed
+  // Auto-save a server snapshot every 2 minutes if the board changed
   useEffect(() => {
     if (!boardId || !token || !canEdit) return;
-    const timer = setInterval(async () => {
+    const timer = window.setInterval(async () => {
       if (objects.length === 0 || objects.length === lastSavedCountRef.current) return;
       try {
         const res = await fetch(`/api/boards/${boardId}/versions`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
           body: JSON.stringify({ label: `Auto-save (${objects.length} objs)` }),
         });
         if (res.ok) lastSavedCountRef.current = objects.length;
@@ -250,19 +215,16 @@ export default function App() {
     return () => clearInterval(timer);
   }, [boardId, token, canEdit, objects.length]);
 
-  // M4: Server Version History helpers
   const fetchVersions = async () => {
     if (!boardId || !token) return;
     try {
-      const res = await fetch(`/api/boards/${boardId}/versions`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetch(`/api/boards/${boardId}/versions`, { headers: { Authorization: `Bearer ${token}` } });
       if (res.ok) {
         const data = await res.json();
         setVersions(data.versions || []);
       }
     } catch {
-      // ignore network error
+      // ignore
     }
   };
 
@@ -272,10 +234,7 @@ export default function App() {
     try {
       const res = await fetch(`/api/boards/${boardId}/versions`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ label }),
       });
       if (res.ok) {
@@ -300,6 +259,7 @@ export default function App() {
       });
       if (res.ok) {
         setHistoryOpen(false);
+        setSelectedIds([]);
         pushAiLog("Restored board from server snapshot (CRDT synced).", "done");
         setTimeout(zoomToFit, 100);
       } else {
@@ -331,9 +291,7 @@ export default function App() {
 
   const clearAllHistory = async () => {
     if (!boardId || !token || !canEdit) return;
-    if (!window.confirm("Clear ALL server version history snapshots? Your current board will not be erased.")) {
-      return;
-    }
+    if (!window.confirm("Clear ALL server version history snapshots? Your current board will not be erased.")) return;
     try {
       const res = await fetch(`/api/boards/${boardId}/versions`, {
         method: "DELETE",
@@ -351,7 +309,7 @@ export default function App() {
     }
   };
 
-  // M5: Detect @mentions in comments and push to in-app notification bell
+  // Detect @mentions
   useEffect(() => {
     comments.forEach((c) => {
       const matches = c.text.match(/@[a-zA-Z0-9_-]+/g);
@@ -379,26 +337,7 @@ export default function App() {
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
-  const clearBoard = async () => {
-    if (!canEdit || !docRef.current) return;
-    if (!window.confirm("Clear the entire board? A safety snapshot will be saved to History.")) {
-      return;
-    }
-    if (objects.length > 0) {
-      await createCheckpoint("Before Clear Board");
-    }
-    docRef.current.transact(() => {
-      docRef.current?.getMap<BoardObject>("objects").clear();
-      docRef.current?.getMap<CommentPin>("comments").clear();
-    });
-    setSelectedId(null);
-    setOpenCommentId(null);
-    setPan({ x: 0, y: 0 });
-    setZoom(1);
-    pushAiLog("Board cleared (safety snapshot saved in History).", "info");
-  };
-
-  // 1. Initialize or join board session
+  // Session bootstrap
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const existingBoard = params.get("board");
@@ -412,7 +351,7 @@ export default function App() {
         const cached = sessionStorage.getItem(`mirro-tokens-${existingBoard}`);
         if (cached) setRoleTokens(JSON.parse(cached));
       } catch {
-        // ignore storage errors
+        // ignore
       }
       return;
     }
@@ -431,7 +370,6 @@ export default function App() {
         setToken(data.owner_token);
         setRole("owner");
         sessionStorage.setItem(`mirro-tokens-${data.board_id}`, JSON.stringify(tokensMap));
-
         const url = new URL(window.location.href);
         url.searchParams.set("board", data.board_id);
         url.searchParams.set("token", data.owner_token);
@@ -447,24 +385,22 @@ export default function App() {
     setToken(nextToken);
     setTool("select");
     setArrowStartId(null);
-    setSelectedId(null);
-    if (nextRole !== "owner" && nextRole !== "editor") {
-      setAiOpen(false);
-    }
+    setSelectedIds([]);
+    setEditingId(null);
+    if (nextRole !== "owner" && nextRole !== "editor") setAiOpen(false);
     const url = new URL(window.location.href);
     url.searchParams.set("token", nextToken);
     window.history.replaceState({}, "", url.toString());
   };
 
-  // 2. Connect Yjs CRDT + IndexedDB + WebSocket
+  // Yjs CRDT + IndexedDB + WebSocket
   useEffect(() => {
     if (!boardId || !token) return;
-
     const doc = new Y.Doc();
     docRef.current = doc;
     const yObjects = doc.getMap<BoardObject>("objects");
     const yComments = doc.getMap<CommentPin>("comments");
-    undoRef.current = new Y.UndoManager([yObjects, yComments]);
+    undoRef.current = new Y.UndoManager([yObjects, yComments], { captureTimeout: 500 });
 
     new IndexeddbPersistence(`mirro-${boardId}`, doc);
 
@@ -476,8 +412,7 @@ export default function App() {
     syncComments();
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/ws?boardId=${boardId}&token=${token}`;
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?boardId=${boardId}&token=${token}`);
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
 
@@ -490,19 +425,14 @@ export default function App() {
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === "cursor" && msg.userId !== meRef.current.userId) {
-            setRemoteCursors((prev) => ({
-              ...prev,
-              [msg.userId]: { ...msg, lastSeen: Date.now() },
-            }));
+            setRemoteCursors((prev) => ({ ...prev, [msg.userId]: { ...msg, lastSeen: Date.now() } }));
           }
         } catch {
-          // ignore malformed presence frames
+          // ignore
         }
         return;
       }
-
-      const update = new Uint8Array(event.data as ArrayBuffer);
-      Y.applyUpdate(doc, update, "remote");
+      Y.applyUpdate(doc, new Uint8Array(event.data as ArrayBuffer), "remote");
     };
 
     doc.on("update", (update: Uint8Array, origin: unknown) => {
@@ -511,7 +441,7 @@ export default function App() {
       }
     });
 
-    const pruneTimer = setInterval(() => {
+    const pruneTimer = window.setInterval(() => {
       const now = Date.now();
       setRemoteCursors((prev) => {
         const next: Record<string, RemoteCursor> = {};
@@ -531,107 +461,328 @@ export default function App() {
     };
   }, [boardId, token]);
 
-  // 3. Auto-Layout
+  // Coordinate helper
+  const toWorld = (clientX: number, clientY: number) => ({
+    x: (clientX - pan.x) / zoom,
+    y: (clientY - pan.y) / zoom,
+  });
+
+  const getViewportCenterWorld = () => {
+    const leftOffset = presentMode ? 0 : sidebarTab ? 312 : 56;
+    const topOffset = presentMode ? 0 : 92;
+    return toWorld(
+      leftOffset + (window.innerWidth - leftOffset) / 2,
+      topOffset + (window.innerHeight - topOffset) / 2
+    );
+  };
+
+  // Object mutations
+  const patchObject = (id: string, patch: Partial<BoardObject>) => {
+    if (!canEdit || !docRef.current) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const cur = yObjects.get(id);
+    if (!cur) return;
+    docRef.current.transact(() => yObjects.set(id, { ...cur, ...patch }));
+  };
+
+  const patchSelected = (patch: Partial<BoardObject>) => {
+    if (!canEdit || !docRef.current || selectedIds.length === 0) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    docRef.current.transact(() => {
+      selectedIds.forEach((id) => {
+        const cur = yObjects.get(id);
+        if (cur) yObjects.set(id, { ...cur, ...patch });
+      });
+    });
+  };
+
+  const insertObjectAtCenter = (preset: Partial<BoardObject>) => {
+    if (!canEdit || !docRef.current) return;
+    const c = getViewportCenterWorld();
+    const w = preset.w ?? 170;
+    const h = preset.h ?? 96;
+    const id = crypto.randomUUID();
+    const jitter = (Math.random() - 0.5) * 32;
+    const maxZ = objects.reduce((m, o) => Math.max(m, o.zIndex || 0), 1);
+    const obj: BoardObject = {
+      id,
+      type: preset.type ?? "rect",
+      shapeKind: preset.shapeKind,
+      x: snap(c.x - w / 2 + jitter),
+      y: snap(c.y - h / 2 + jitter),
+      w,
+      h,
+      text: preset.text ?? "Node",
+      color: preset.color ?? COLORS[preset.type ?? "rect"],
+      zIndex: typeof preset.zIndex === "number" ? preset.zIndex : maxZ + 1,
+      locked: false,
+      hidden: false,
+      fontSizePx: preset.fontSizePx,
+      fontFamily: preset.fontFamily,
+      bold: preset.bold,
+      align: preset.align ?? "center",
+      textColor: preset.textColor,
+      strokeColor: preset.strokeColor,
+      strokeWidth: preset.strokeWidth,
+      strokeStyle: preset.strokeStyle,
+      borderRadius: preset.borderRadius,
+    };
+    docRef.current.transact(() => {
+      docRef.current?.getMap<BoardObject>("objects").set(id, obj);
+    });
+    setSelectedIds([id]);
+    setTool("select");
+  };
+
+  const createConnector = (fromId: string, toId: string) => {
+    if (!canEdit || !docRef.current || fromId === toId) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const dup = Array.from(yObjects.values()).some(
+      (o) => o.type === "connector" && o.fromId === fromId && o.toId === toId
+    );
+    if (dup) return;
+    const id = crypto.randomUUID();
+    docRef.current.transact(() => {
+      yObjects.set(id, { id, type: "connector", x: 0, y: 0, w: 10, h: 10, text: "", fromId, toId, zIndex: 1 });
+    });
+  };
+
+  const copySelected = () => {
+    const chosen = objects.filter((o) => selectedIds.includes(o.id) && o.type !== "connector");
+    if (chosen.length === 0) return;
+    const idSet = new Set(chosen.map((o) => o.id));
+    const internalConns = objects.filter(
+      (o) => o.type === "connector" && o.fromId && o.toId && idSet.has(o.fromId) && idSet.has(o.toId)
+    );
+    clipboardRef.current = [...chosen, ...internalConns];
+  };
+
+  const pasteClipboard = () => {
+    if (!canEdit || !docRef.current || clipboardRef.current.length === 0) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const idMap = new Map<string, string>();
+    const newSel: string[] = [];
+    const maxZ = objects.reduce((m, o) => Math.max(m, o.zIndex || 0), 1);
+
+    docRef.current.transact(() => {
+      clipboardRef.current
+        .filter((o) => o.type !== "connector")
+        .forEach((o, i) => {
+          const nid = crypto.randomUUID();
+          idMap.set(o.id, nid);
+          newSel.push(nid);
+          yObjects.set(nid, { ...o, id: nid, x: o.x + 28, y: o.y + 28, locked: false, hidden: false, zIndex: maxZ + i + 1 });
+        });
+      clipboardRef.current
+        .filter((o) => o.type === "connector")
+        .forEach((c) => {
+          const f = c.fromId ? idMap.get(c.fromId) : undefined;
+          const t = c.toId ? idMap.get(c.toId) : undefined;
+          if (f && t) {
+            const nid = crypto.randomUUID();
+            yObjects.set(nid, { ...c, id: nid, fromId: f, toId: t });
+          }
+        });
+    });
+    // Shift clipboard baseline so repeated pastes cascade cleanly
+    clipboardRef.current = clipboardRef.current.map((o) =>
+      o.type === "connector" ? o : { ...o, x: o.x + 28, y: o.y + 28 }
+    );
+    setSelectedIds(newSel);
+  };
+
+  const duplicateSelected = () => {
+    if (!canEdit || selectedIds.length === 0) return;
+    copySelected();
+    pasteClipboard();
+  };
+
+  const deleteIds = (ids: string[]) => {
+    if (!canEdit || !docRef.current || ids.length === 0) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const idSet = new Set(ids);
+    docRef.current.transact(() => {
+      ids.forEach((id) => {
+        const target = yObjects.get(id);
+        if (target && !target.locked) yObjects.delete(id);
+      });
+      for (const [k, v] of yObjects.entries()) {
+        if (v.type === "connector" && ((v.fromId && idSet.has(v.fromId)) || (v.toId && idSet.has(v.toId)))) {
+          const fromGone = v.fromId && !yObjects.has(v.fromId);
+          const toGone = v.toId && !yObjects.has(v.toId);
+          if (fromGone || toGone) yObjects.delete(k);
+        }
+      }
+    });
+    setSelectedIds((prev) => prev.filter((id) => yObjects.has(id)));
+  };
+
+  const shiftLayerBulk = (dir: "front" | "back") => {
+    if (!canEdit || !docRef.current || selectedIds.length === 0) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const maxZ = objects.reduce((m, o) => Math.max(m, o.zIndex || 0), 0);
+    const minZ = objects.reduce((m, o) => Math.min(m, o.zIndex || 0), 0);
+    docRef.current.transact(() => {
+      selectedIds.forEach((id, i) => {
+        const o = yObjects.get(id);
+        if (!o) return;
+        yObjects.set(id, { ...o, zIndex: dir === "front" ? maxZ + 1 + i : minZ - 1 - i });
+      });
+    });
+  };
+
+  const stepSingleLayer = (id: string, dir: "up" | "down") => {
+    if (!canEdit || !docRef.current) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const list = Array.from(yObjects.values())
+      .filter((o) => o.type !== "connector")
+      .sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
+    const idx = list.findIndex((o) => o.id === id);
+    if (idx === -1) return;
+    const targetIdx = dir === "up" ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
+    if (idx === targetIdx) return;
+    [list[idx], list[targetIdx]] = [list[targetIdx], list[idx]];
+    docRef.current.transact(() => {
+      list.forEach((item, i) => yObjects.set(item.id, { ...item, zIndex: i + 1 }));
+    });
+  };
+
+  const alignSelected = (mode: AlignMode) => {
+    if (!canEdit || !docRef.current) return;
+    const items = selectedObjs.filter((o) => o.type !== "connector" && !o.locked);
+    if (items.length < 2) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const minX = Math.min(...items.map((o) => o.x));
+    const maxX = Math.max(...items.map((o) => o.x + o.w));
+    const minY = Math.min(...items.map((o) => o.y));
+    const maxY = Math.max(...items.map((o) => o.y + o.h));
+
+    docRef.current.transact(() => {
+      if (mode === "distH" && items.length >= 3) {
+        const sorted = [...items].sort((a, b) => a.x - b.x);
+        const totalW = sorted.reduce((s, o) => s + o.w, 0);
+        const gap = (maxX - minX - totalW) / (sorted.length - 1);
+        let cursor = minX;
+        sorted.forEach((o) => {
+          yObjects.set(o.id, { ...o, x: Math.round(cursor) });
+          cursor += o.w + gap;
+        });
+        return;
+      }
+      if (mode === "distV" && items.length >= 3) {
+        const sorted = [...items].sort((a, b) => a.y - b.y);
+        const totalH = sorted.reduce((s, o) => s + o.h, 0);
+        const gap = (maxY - minY - totalH) / (sorted.length - 1);
+        let cursor = minY;
+        sorted.forEach((o) => {
+          yObjects.set(o.id, { ...o, y: Math.round(cursor) });
+          cursor += o.h + gap;
+        });
+        return;
+      }
+      items.forEach((o) => {
+        let nx = o.x;
+        let ny = o.y;
+        if (mode === "left") nx = minX;
+        if (mode === "centerX") nx = Math.round((minX + maxX) / 2 - o.w / 2);
+        if (mode === "right") nx = maxX - o.w;
+        if (mode === "top") ny = minY;
+        if (mode === "centerY") ny = Math.round((minY + maxY) / 2 - o.h / 2);
+        if (mode === "bottom") ny = maxY - o.h;
+        yObjects.set(o.id, { ...o, x: nx, y: ny });
+      });
+    });
+  };
+
+  const clearBoard = async () => {
+    if (!canEdit || !docRef.current) return;
+    if (!window.confirm("Clear the entire board? A safety snapshot will be saved to History.")) return;
+    if (objects.length > 0) await createCheckpoint("Before Clear Board");
+    docRef.current.transact(() => {
+      docRef.current?.getMap<BoardObject>("objects").clear();
+      docRef.current?.getMap<CommentPin>("comments").clear();
+    });
+    setSelectedIds([]);
+    setEditingId(null);
+    setOpenCommentId(null);
+    pushAiLog("Board cleared (safety snapshot saved in History).", "info");
+  };
+
+  const zoomToFit = () => {
+    const boxes = allVisibleBoxes;
+    const leftPad = presentMode ? 40 : sidebarTab ? 340 : 80;
+    const topPad = presentMode ? 40 : 120;
+    const availW = Math.max(300, window.innerWidth - leftPad - 60);
+    const availH = Math.max(240, window.innerHeight - topPad - 80);
+
+    if (boxes.length === 0) {
+      setZoom(1);
+      setPan({ x: leftPad, y: topPad });
+      return;
+    }
+    const minX = Math.min(...boxes.map((o) => o.x));
+    const minY = Math.min(...boxes.map((o) => o.y));
+    const maxX = Math.max(...boxes.map((o) => o.x + o.w));
+    const maxY = Math.max(...boxes.map((o) => o.y + o.h));
+    const bw = Math.max(240, maxX - minX + 120);
+    const bh = Math.max(200, maxY - minY + 120);
+    const nextZoom = Math.min(1.4, Math.max(0.25, Math.min(availW / bw, availH / bh)));
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    setZoom(nextZoom);
+    setPan({
+      x: Math.round(leftPad + availW / 2 - cx * nextZoom),
+      y: Math.round(topPad + availH / 2 - cy * nextZoom),
+    });
+  };
+
   const autoLayoutBoard = () => {
     if (!canEdit || !docRef.current) return;
     const yObjects = docRef.current.getMap<BoardObject>("objects");
-    const items = Array.from(yObjects.values()).filter((o) => o.type !== "connector" && o.type !== "frame");
+    const items = Array.from(yObjects.values()).filter((o) => o.type !== "connector" && o.type !== "frame" && !o.hidden);
     if (items.length === 0) return;
-
     const cols = Math.max(2, Math.min(4, Math.ceil(Math.sqrt(items.length))));
-    const gapX = 60;
-    const gapY = 60;
-    const startX = 120;
-    const startY = 140;
-
     docRef.current.transact(() => {
       items.forEach((item, idx) => {
         const col = idx % cols;
         const row = Math.floor(idx / cols);
         yObjects.set(item.id, {
           ...item,
-          x: snap(startX + col * (Math.max(item.w, 180) + gapX)),
-          y: snap(startY + row * (Math.max(item.h, 110) + gapY)),
+          x: snap(120 + col * (Math.max(item.w, 180) + 60)),
+          y: snap(140 + row * (Math.max(item.h, 110) + 60)),
         });
       });
     });
-    pushAiLog(`Auto-aligned ${items.length} objects into a clean ${cols}-column grid (1 CRDT tx).`, "done");
+    pushAiLog(`Auto-aligned ${items.length} objects into a ${cols}-column grid.`, "done");
     setTimeout(zoomToFit, 80);
   };
 
-  // 4. Apply Starter Template
-  const applyTemplate = (kind: "architecture" | "retro" | "roadmap") => {
+  const applyTemplate = (kind: "architecture" | "retro" | "roadmap" | "flowchart") => {
     if (!canEdit || !docRef.current) return;
+    const tpl = buildTemplateItems(kind);
+    setBoardTitle(tpl.title);
     const yObjects = docRef.current.getMap<BoardObject>("objects");
-    const newItems: BoardObject[] = [];
-
-    if (kind === "architecture") {
-      setBoardTitle("Microservices Architecture");
-      const n1 = { id: crypto.randomUUID(), type: "rect" as const, x: 100, y: 220, w: 170, h: 90, text: "Web / Mobile\nClient", color: "#BFDBFE", bold: true, align: "center" as const, zIndex: 2 };
-      const n2 = { id: crypto.randomUUID(), type: "rect" as const, x: 350, y: 220, w: 170, h: 90, text: "API Gateway\n& Auth", color: "#DDD6FE", bold: true, align: "center" as const, zIndex: 2 };
-      const n3 = { id: crypto.randomUUID(), type: "rect" as const, x: 600, y: 120, w: 170, h: 90, text: "Core Service\n(Node / Java)", color: "#FEF08A", bold: true, align: "center" as const, zIndex: 2 };
-      const n4 = { id: crypto.randomUUID(), type: "rect" as const, x: 600, y: 320, w: 170, h: 90, text: "AI Worker\nQueue", color: "#FBCFE8", bold: true, align: "center" as const, zIndex: 2 };
-      const n5 = { id: crypto.randomUUID(), type: "rect" as const, x: 860, y: 220, w: 170, h: 90, text: "Redis + Primary\nDatabase", color: "#BBF7D0", bold: true, align: "center" as const, zIndex: 2 };
-      newItems.push(
-        n1, n2, n3, n4, n5,
-        { id: crypto.randomUUID(), type: "connector", x: 0, y: 0, w: 10, h: 10, text: "", fromId: n1.id, toId: n2.id, zIndex: 1 },
-        { id: crypto.randomUUID(), type: "connector", x: 0, y: 0, w: 10, h: 10, text: "", fromId: n2.id, toId: n3.id, zIndex: 1 },
-        { id: crypto.randomUUID(), type: "connector", x: 0, y: 0, w: 10, h: 10, text: "", fromId: n2.id, toId: n4.id, zIndex: 1 },
-        { id: crypto.randomUUID(), type: "connector", x: 0, y: 0, w: 10, h: 10, text: "", fromId: n3.id, toId: n5.id, zIndex: 1 },
-        { id: crypto.randomUUID(), type: "connector", x: 0, y: 0, w: 10, h: 10, text: "", fromId: n4.id, toId: n5.id, zIndex: 1 }
-      );
-    } else if (kind === "retro") {
-      setBoardTitle("Sprint Retrospective");
-      newItems.push(
-        { id: crypto.randomUUID(), type: "frame", x: 80, y: 120, w: 280, h: 400, text: "WENT WELL", color: "#ECFDF5", zIndex: 0 },
-        { id: crypto.randomUUID(), type: "frame", x: 400, y: 120, w: 280, h: 400, text: "TO IMPROVE", color: "#FEF3C7", zIndex: 0 },
-        { id: crypto.randomUUID(), type: "frame", x: 720, y: 120, w: 280, h: 400, text: "ACTION ITEMS", color: "#EFF6FF", zIndex: 0 },
-        { id: crypto.randomUUID(), type: "sticky", x: 110, y: 180, w: 220, h: 110, text: "Zero-downtime release!", color: "#BBF7D0", align: "left", zIndex: 2 },
-        { id: crypto.randomUUID(), type: "sticky", x: 430, y: 180, w: 220, h: 110, text: "Need faster CI checks", color: "#FEF08A", align: "left", zIndex: 2 },
-        { id: crypto.randomUUID(), type: "sticky", x: 750, y: 180, w: 220, h: 110, text: "Add automated eval script", color: "#BFDBFE", align: "left", zIndex: 2 }
-      );
-    } else {
-      setBoardTitle("Q1 Product Roadmap");
-      newItems.push(
-        { id: crypto.randomUUID(), type: "frame", x: 80, y: 140, w: 300, h: 320, text: "NOW (M1)", color: "#EFF6FF", zIndex: 0 },
-        { id: crypto.randomUUID(), type: "frame", x: 420, y: 140, w: 300, h: 320, text: "NEXT (M2)", color: "#F5F3FF", zIndex: 0 },
-        { id: crypto.randomUUID(), type: "frame", x: 760, y: 140, w: 300, h: 320, text: "LATER (M3)", color: "#F1F5F9", zIndex: 0 },
-        { id: crypto.randomUUID(), type: "rect", x: 110, y: 200, w: 240, h: 80, text: "Real-Time CRDT Sync", color: "#BFDBFE", bold: true, zIndex: 2 },
-        { id: crypto.randomUUID(), type: "rect", x: 450, y: 200, w: 240, h: 80, text: "AI Facilitator Studio", color: "#DDD6FE", bold: true, zIndex: 2 },
-        { id: crypto.randomUUID(), type: "rect", x: 790, y: 200, w: 240, h: 80, text: "Enterprise SSO & Audit", color: "#FED7AA", bold: true, zIndex: 2 }
-      );
-    }
-
     docRef.current.transact(() => {
       yObjects.clear();
-      newItems.forEach((item) => yObjects.set(item.id, item));
+      tpl.items.forEach((item) => yObjects.set(item.id, item));
     });
-    setTemplatesOpen(false);
-    pushAiLog(`Loaded "${kind}" starter template (${newItems.length} objects).`, "done");
+    setSelectedIds([]);
+    setEditingId(null);
+    pushAiLog(`Loaded "${kind}" template (${tpl.items.length} objects).`, "done");
     setTimeout(zoomToFit, 80);
   };
 
-  // 5. Async AI Facilitator
+  // AI Facilitator
   const runAiTask = async (task: "cluster" | "diagram" | "summary", customPrompt?: string) => {
     if (!boardId || !token || !canEdit) return;
     const promptToSend = customPrompt ?? aiPrompt;
     setAiOpen(true);
     pushAiLog(`Queued AI ${task}: "${promptToSend.slice(0, 40)}"`, "info");
-    setAiJob({
-      id: "pending",
-      task,
-      status: "queued",
-      progress: 10,
-      message: "Planning changes...",
-    });
-
+    setAiJob({ id: "pending", task, status: "queued", progress: 10, message: "Planning changes..." });
     try {
       const res = await fetch(`/api/boards/${boardId}/ai`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ task, prompt: promptToSend }),
       });
       if (!res.ok) {
@@ -640,13 +791,10 @@ export default function App() {
         pushAiLog(`Error: ${err.error || "Request failed"}`, "error");
         return;
       }
-
       const { jobId } = await res.json();
-      const poll = setInterval(async () => {
+      const poll = window.setInterval(async () => {
         try {
-          const pollRes = await fetch(`/api/boards/${boardId}/ai/${jobId}`, {
-            headers: { Authorization: `Bearer ${token}` },
-          });
+          const pollRes = await fetch(`/api/boards/${boardId}/ai/${jobId}`, { headers: { Authorization: `Bearer ${token}` } });
           if (!pollRes.ok) {
             clearInterval(poll);
             return;
@@ -665,89 +813,17 @@ export default function App() {
         }
       }, 250);
     } catch {
-      setAiJob({ id: "err", task, status: "error", progress: 100, message: "Network error calling AI endpoint" });
+      setAiJob({ id: "err", task, status: "error", progress: 100, message: "Network error" });
       pushAiLog("Network error calling AI endpoint", "error");
     }
   };
 
-  // Object mutations
-  const patchObject = (id: string, patch: Partial<BoardObject>) => {
-    if (!canEdit || !docRef.current) return;
-    const yObjects = docRef.current.getMap<BoardObject>("objects");
-    const current = yObjects.get(id);
-    if (!current) return;
-    docRef.current.transact(() => {
-      yObjects.set(id, { ...current, ...patch });
-    });
-  };
-
-  const duplicateSelected = () => {
-    if (!canEdit || !selectedObj || selectedObj.type === "connector" || !docRef.current) return;
-    const id = crypto.randomUUID();
-    const copy: BoardObject = {
-      ...selectedObj,
-      id,
-      x: snap(selectedObj.x + 30),
-      y: snap(selectedObj.y + 30),
-      locked: false,
-      zIndex: (selectedObj.zIndex || 0) + 1,
-    };
-    docRef.current.transact(() => {
-      docRef.current?.getMap<BoardObject>("objects").set(id, copy);
-    });
-    setSelectedId(id);
-  };
-
-  const deleteSelected = () => {
-    if (!selectedId || !docRef.current || !canEdit) return;
-    const yObjects = docRef.current.getMap<BoardObject>("objects");
-    const target = yObjects.get(selectedId);
-    if (target?.locked) return;
-    docRef.current.transact(() => {
-      yObjects.delete(selectedId);
-      for (const [k, v] of yObjects.entries()) {
-        if (v.type === "connector" && (v.fromId === selectedId || v.toId === selectedId)) {
-          yObjects.delete(k);
-        }
-      }
-    });
-    setSelectedId(null);
-  };
-
-  const shiftLayer = (delta: number) => {
-    if (!selectedObj || !canEdit) return;
-    const maxZ = objects.reduce((m, o) => Math.max(m, o.zIndex || 0), 0);
-    const minZ = objects.reduce((m, o) => Math.min(m, o.zIndex || 0), 0);
-    patchObject(selectedObj.id, { zIndex: delta > 0 ? maxZ + 1 : minZ - 1 });
-  };
-
-  const zoomToFit = () => {
-    const boxes = objects.filter((o) => o.type !== "connector");
-    if (boxes.length === 0) {
-      setPan({ x: 0, y: 0 });
-      setZoom(1);
-      return;
-    }
-    const minX = Math.min(...boxes.map((o) => o.x));
-    const minY = Math.min(...boxes.map((o) => o.y));
-    const maxX = Math.max(...boxes.map((o) => o.x + o.w));
-    const maxY = Math.max(...boxes.map((o) => o.y + o.h));
-    const bw = Math.max(240, maxX - minX + 180);
-    const bh = Math.max(240, maxY - minY + 180);
-    const nextZoom = Math.min(1.4, Math.max(0.25, Math.min(window.innerWidth / bw, window.innerHeight / bh)));
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-    setZoom(nextZoom);
-    setPan({
-      x: Math.round(window.innerWidth / 2 - cx * nextZoom),
-      y: Math.round(window.innerHeight / 2 - cy * nextZoom),
-    });
-  };
-
-  // Export helpers (JSON, SVG, PNG, PDF)
+  // Exports
   const exportBoardJson = () => {
-    const payload = { boardId, title: boardTitle, exportedAt: new Date().toISOString(), objects, comments };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const blob = new Blob(
+      [JSON.stringify({ boardId, title: boardTitle, exportedAt: new Date().toISOString(), objects, comments }, null, 2)],
+      { type: "application/json" }
+    );
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -757,67 +833,8 @@ export default function App() {
     pushAiLog("Exported board as JSON.", "done");
   };
 
-  const escapeXml = (s: string) =>
-    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-
-  const buildBoardSvg = () => {
-    const boxes = objects.filter((o) => o.type !== "connector");
-    const pad = 60;
-    const minX = boxes.length ? Math.min(...boxes.map((o) => o.x)) - pad : 0;
-    const minY = boxes.length ? Math.min(...boxes.map((o) => o.y)) - pad : 0;
-    const maxX = boxes.length ? Math.max(...boxes.map((o) => o.x + o.w)) + pad : 800;
-    const maxY = boxes.length ? Math.max(...boxes.map((o) => o.y + o.h)) + pad : 600;
-    const width = Math.max(400, Math.round(maxX - minX));
-    const height = Math.max(300, Math.round(maxY - minY));
-    const bg = darkMode ? "#020617" : "#F8FAFC";
-    const strokeCol = darkMode ? "#94A3B8" : "#475569";
-
-    const lines: string[] = [];
-    lines.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${minX} ${minY} ${width} ${height}">`);
-    lines.push(`<defs><marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="${strokeCol}"/></marker></defs>`);
-    lines.push(`<rect x="${minX}" y="${minY}" width="${width}" height="${height}" fill="${bg}" />`);
-
-    connectors.forEach((c) => {
-      if (c.fromId && c.toId) {
-        const a = nodesById.get(c.fromId);
-        const b = nodesById.get(c.toId);
-        if (!a || !b) return;
-        const start = getEdgeAnchor(a, b.x + b.w / 2, b.y + b.h / 2);
-        const end = getEdgeAnchor(b, a.x + a.w / 2, a.y + a.h / 2);
-        const mx = (start.x + end.x) / 2;
-        lines.push(`<path d="M ${start.x} ${start.y} C ${mx} ${start.y}, ${mx} ${end.y}, ${end.x} ${end.y}" fill="none" stroke="${strokeCol}" stroke-width="2.5" marker-end="url(#arr)" />`);
-      } else {
-        lines.push(`<line x1="${c.x}" y1="${c.y + (c.h || 4) / 2}" x2="${c.x + Math.max(12, c.w)}" y2="${c.y + (c.h || 4) / 2}" stroke="${strokeCol}" stroke-width="2.5" marker-end="url(#arr)" />`);
-      }
-    });
-
-    sortedNodes.forEach((o) => {
-      const fill = o.color || COLORS[o.type];
-      if (o.type === "ellipse") {
-        lines.push(`<ellipse cx="${o.x + o.w / 2}" cy="${o.y + o.h / 2}" rx="${o.w / 2}" ry="${o.h / 2}" fill="${fill}" stroke="#94A3B8" stroke-width="1.5" />`);
-      } else {
-        const dash = o.type === "frame" ? ` stroke-dasharray="6 4"` : "";
-        lines.push(`<rect x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" rx="12" fill="${fill}" stroke="#94A3B8" stroke-width="1.5"${dash} />`);
-      }
-      const textLines = (o.text || "").split("\n");
-      const fontSize = o.fontSize === "lg" ? 18 : o.fontSize === "sm" ? 12 : 14;
-      const fontWeight = o.bold ? "700" : "500";
-      const startY = o.type === "frame" ? o.y + 22 : o.y + o.h / 2 - ((textLines.length - 1) * (fontSize + 4)) / 2;
-      const xPos = o.type === "frame" || o.align === "left" ? o.x + 14 : o.x + o.w / 2;
-      const anchor = o.type === "frame" || o.align === "left" ? "start" : "middle";
-      textLines.forEach((line, idx) => {
-        lines.push(
-          `<text x="${xPos}" y="${startY + idx * (fontSize + 4)}" text-anchor="${anchor}" dominant-baseline="middle" font-family="Inter, Arial, sans-serif" font-size="${fontSize}" font-weight="${fontWeight}" fill="#0F172A">${escapeXml(line)}</text>`
-        );
-      });
-    });
-
-    lines.push(`</svg>`);
-    return { svg: lines.join("\n"), width, height };
-  };
-
   const exportBoardSvg = () => {
-    const { svg } = buildBoardSvg();
+    const { svg } = buildBoardSvg(objects, darkMode);
     const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -830,22 +847,19 @@ export default function App() {
   };
 
   const exportBoardPng = () => {
-    const { svg, width, height } = buildBoardSvg();
+    const { svg, width, height } = buildBoardSvg(objects, darkMode);
     const img = new Image();
-    const svgBlob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(svgBlob);
+    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }));
     img.onload = () => {
-      const scale = 2; // crisp HD output
       const canvas = document.createElement("canvas");
-      canvas.width = width * scale;
-      canvas.height = height * scale;
+      canvas.width = width * 2;
+      canvas.height = height * 2;
       const ctx = canvas.getContext("2d");
       if (ctx) {
-        ctx.scale(scale, scale);
+        ctx.scale(2, 2);
         ctx.drawImage(img, 0, 0);
-        const pngUrl = canvas.toDataURL("image/png");
         const a = document.createElement("a");
-        a.href = pngUrl;
+        a.href = canvas.toDataURL("image/png");
         a.download = `${(boardTitle || "mirro-board").toLowerCase().replace(/\s+/g, "-")}.png`;
         a.click();
       }
@@ -857,55 +871,45 @@ export default function App() {
   };
 
   const exportBoardPdf = () => {
-    const { svg } = buildBoardSvg();
+    const { svg } = buildBoardSvg(objects, darkMode);
     const win = window.open("", "_blank");
     if (!win) {
       pushAiLog("Pop-up blocked — allow pop-ups to export PDF.", "error");
       return;
     }
-    win.document.write(`<!doctype html><html><head><title>${escapeXml(boardTitle || "Mirro Board")}</title>
-      <style>
-        body { margin: 0; padding: 24px; display: flex; flex-direction: column; align-items: center; font-family: Inter, sans-serif; }
-        h2 { margin: 0 0 12px 0; font-size: 16px; color: #0f172a; }
-        svg { max-width: 100%; height: auto; border: 1px solid #e2e8f0; border-radius: 12px; }
-        @media print { body { padding: 0; } svg { border: none; } }
-      </style></head><body>
-      <h2>${escapeXml(boardTitle || "Mirro Board")}</h2>
-      ${svg}
-      <script>window.onload = () => { setTimeout(() => window.print(), 200); };</script>
-      </body></html>`);
+    win.document.write(`<!doctype html><html><head><title>${boardTitle}</title><style>body{margin:0;padding:24px;display:flex;flex-direction:column;align-items:center;font-family:Inter,sans-serif;}h2{margin:0 0 12px;font-size:16px;}svg{max-width:100%;height:auto;border:1px solid #e2e8f0;border-radius:12px;}@media print{body{padding:0;}svg{border:none;}}</style></head><body><h2>${boardTitle}</h2>${svg}<script>window.onload=()=>setTimeout(()=>window.print(),200);</script></body></html>`);
     win.document.close();
     setExportOpen(false);
     pushAiLog("Opened print-ready PDF view.", "done");
   };
 
-  const toCanvasCoords = (clientX: number, clientY: number) => ({
-    x: (clientX - pan.x) / zoom,
-    y: (clientY - pan.y) / zoom,
-  });
-
+  // Canvas pointer interactions
   const handleCanvasMouseDown = (e: React.MouseEvent) => {
-    if (e.target !== e.currentTarget) return;
-    setArrowStartId(null);
+    setContextMenu(null);
     setExportOpen(false);
+    setNotifOpen(false);
+    if (e.button === 2) return;
 
-    if (tool === "select" || tool === "arrow") {
-      setSelectedId(null);
-      setOpenCommentId(null);
+    // Middle click, Hand tool, or Spacebar -> Pan
+    if (e.button === 1 || tool === "hand" || spaceHeld) {
+      e.preventDefault();
       dragRef.current = {
         mode: "pan",
         startX: e.clientX,
         startY: e.clientY,
-        origX: pan.x,
-        origY: pan.y,
+        origPanX: pan.x,
+        origPanY: pan.y,
       };
       return;
     }
 
-    const pos = toCanvasCoords(e.clientX, e.clientY);
+    if (e.target !== e.currentTarget) return;
+    setEditingId(null);
+    setArrowStartId(null);
 
     if (tool === "comment") {
       if (!canComment) return;
+      const pos = toWorld(e.clientX, e.clientY);
       const id = crypto.randomUUID();
       docRef.current?.transact(() => {
         docRef.current?.getMap<CommentPin>("comments").set(id, {
@@ -924,37 +928,76 @@ export default function App() {
       return;
     }
 
-    if (!canEdit) return;
-
-    const id = crypto.randomUUID();
-    const newObj: BoardObject = {
-      id,
-      type: tool,
-      x: snap(pos.x),
-      y: snap(pos.y),
-      w: tool === "frame" ? 400 : tool === "sticky" ? 180 : 170,
-      h: tool === "frame" ? 300 : tool === "sticky" ? 160 : 96,
-      text: tool === "sticky" ? "New note" : tool === "text" ? "Heading" : tool === "frame" ? "Section" : "Node",
-      color: COLORS[tool],
-      zIndex: objects.length + 1,
-      locked: false,
-      fontSize: tool === "text" ? "lg" : "md",
-      bold: tool === "text" || tool === "frame",
-      align: "center",
+    if (!e.shiftKey) setSelectedIds([]);
+    setOpenCommentId(null);
+    const startW = toWorld(e.clientX, e.clientY);
+    dragRef.current = {
+      mode: "marquee",
+      startX: e.clientX,
+      startY: e.clientY,
+      marqueeStart: startW,
     };
+  };
 
-    docRef.current?.transact(() => {
-      docRef.current?.getMap<BoardObject>("objects").set(id, newObj);
+  const handleNodeMouseDown = (e: React.MouseEvent, obj: BoardObject) => {
+    if (e.button === 2) return;
+    if (tool === "hand" || spaceHeld || e.button === 1) {
+      e.stopPropagation();
+      dragRef.current = { mode: "pan", startX: e.clientX, startY: e.clientY, origPanX: pan.x, origPanY: pan.y };
+      return;
+    }
+    e.stopPropagation();
+    setContextMenu(null);
+
+    if (tool === "arrow" && canEdit) {
+      if (!arrowStartId) setArrowStartId(obj.id);
+      else {
+        createConnector(arrowStartId, obj.id);
+        setArrowStartId(null);
+        setTool("select");
+      }
+      return;
+    }
+
+    if (editingId === obj.id) return;
+    setEditingId(null);
+
+    let nextSel = selectedIds;
+    if (e.shiftKey) {
+      nextSel = selectedIds.includes(obj.id)
+        ? selectedIds.filter((id) => id !== obj.id)
+        : [...selectedIds, obj.id];
+      setSelectedIds(nextSel);
+      return;
+    }
+    if (!selectedIds.includes(obj.id)) {
+      nextSel = [obj.id];
+      setSelectedIds(nextSel);
+    }
+
+    if (!canEdit || obj.locked) return;
+    const snapMap: Record<string, { x: number; y: number; w: number; h: number }> = {};
+    nextSel.forEach((id) => {
+      const o = nodesById.get(id);
+      if (o && o.type !== "connector" && !o.locked) {
+        snapMap[id] = { x: o.x, y: o.y, w: o.w, h: o.h };
+      }
     });
-    setSelectedId(id);
-    setTool("select");
+    if (Object.keys(snapMap).length === 0) return;
+
+    dragRef.current = {
+      mode: "move",
+      startX: e.clientX,
+      startY: e.clientY,
+      moveSnapshot: snapMap,
+    };
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
     const now = Date.now();
     if (wsRef.current?.readyState === WebSocket.OPEN && now - lastCursorSentRef.current > 40) {
       lastCursorSentRef.current = now;
-      const pos = toCanvasCoords(e.clientX, e.clientY);
+      const pos = toWorld(e.clientX, e.clientY);
       wsRef.current.send(
         JSON.stringify({ type: "cursor", ...meRef.current, x: Math.round(pos.x), y: Math.round(pos.y) })
       );
@@ -964,73 +1007,203 @@ export default function App() {
     if (!drag) return;
 
     if (drag.mode === "pan") {
-      setPan({ x: drag.origX + (e.clientX - drag.startX), y: drag.origY + (e.clientY - drag.startY) });
-    } else if (drag.mode === "move" && drag.objId && docRef.current && canEdit) {
+      setPan({ x: (drag.origPanX ?? 0) + (e.clientX - drag.startX), y: (drag.origPanY ?? 0) + (e.clientY - drag.startY) });
+      return;
+    }
+
+    if (drag.mode === "marquee" && drag.marqueeStart) {
+      const cur = toWorld(e.clientX, e.clientY);
+      const x = Math.min(drag.marqueeStart.x, cur.x);
+      const y = Math.min(drag.marqueeStart.y, cur.y);
+      const w = Math.abs(cur.x - drag.marqueeStart.x);
+      const h = Math.abs(cur.y - drag.marqueeStart.y);
+      setMarquee({ x, y, w, h });
+      return;
+    }
+
+    if (drag.mode === "arrow" && drag.arrowFromId) {
+      const src = nodesById.get(drag.arrowFromId);
+      const cur = toWorld(e.clientX, e.clientY);
+      if (src) {
+        const start = getEdgeAnchor(src, cur.x, cur.y);
+        setArrowPreview({ x1: start.x, y1: start.y, x2: cur.x, y2: cur.y });
+      }
+      return;
+    }
+
+    if (drag.mode === "move" && drag.moveSnapshot && docRef.current && canEdit) {
+      const rawDx = (e.clientX - drag.startX) / zoom;
+      const rawDy = (e.clientY - drag.startY) / zoom;
+      const movingIds = Object.keys(drag.moveSnapshot);
+      const movingSet = new Set(movingIds);
+      const others = allVisibleBoxes.filter((o) => !movingSet.has(o.id));
+
+      // Compute combined bounding box for smart magnetic alignment guides
+      const xs = movingIds.map((id) => drag.moveSnapshot![id].x + rawDx);
+      const rights = movingIds.map((id) => drag.moveSnapshot![id].x + drag.moveSnapshot![id].w + rawDx);
+      const ys = movingIds.map((id) => drag.moveSnapshot![id].y + rawDy);
+      const bottoms = movingIds.map((id) => drag.moveSnapshot![id].y + drag.moveSnapshot![id].h + rawDy);
+      const box = {
+        x: Math.min(...xs),
+        y: Math.min(...ys),
+        w: Math.max(...rights) - Math.min(...xs),
+        h: Math.max(...bottoms) - Math.min(...ys),
+      };
+
+      const { dx: gdx, dy: gdy, guides: gLines } = computeAlignGuides(box, others, 7 / zoom);
+      setGuides(gLines);
+
+      const finalDx = gLines.some((g) => g.axis === "x") ? rawDx + gdx : snap(rawDx);
+      const finalDy = gLines.some((g) => g.axis === "y") ? rawDy + gdy : snap(rawDy);
+
       const yObjects = docRef.current.getMap<BoardObject>("objects");
-      const current = yObjects.get(drag.objId);
-      if (!current || current.locked) return;
       docRef.current.transact(() => {
-        yObjects.set(drag.objId!, {
-          ...current,
-          x: snap(drag.origX + (e.clientX - drag.startX) / zoom),
-          y: snap(drag.origY + (e.clientY - drag.startY) / zoom),
+        movingIds.forEach((id) => {
+          const cur = yObjects.get(id);
+          const orig = drag.moveSnapshot![id];
+          if (cur && orig) {
+            yObjects.set(id, { ...cur, x: Math.round(orig.x + finalDx), y: Math.round(orig.y + finalDy) });
+          }
         });
       });
-    } else if (drag.mode === "resize" && drag.objId && drag.handle && docRef.current && canEdit) {
+      return;
+    }
+
+    if (drag.mode === "resize" && drag.resizeTarget && docRef.current && canEdit) {
+      const rt = drag.resizeTarget;
       const yObjects = docRef.current.getMap<BoardObject>("objects");
-      const current = yObjects.get(drag.objId);
-      if (!current || current.locked) return;
-      const dx = (e.clientX - drag.startX) / zoom;
-      const dy = (e.clientY - drag.startY) / zoom;
-      let { x, y, w, h } = {
-        x: drag.origX,
-        y: drag.origY,
-        w: drag.origW ?? current.w,
-        h: drag.origH ?? current.h,
-      };
-      if (drag.handle.includes("e")) w = Math.max(80, snap(w + dx));
-      if (drag.handle.includes("s")) h = Math.max(48, snap(h + dy));
-      if (drag.handle.includes("w")) {
-        const nextW = Math.max(80, snap(w - dx));
-        x = snap(x + (w - nextW));
-        w = nextW;
+      const cur = yObjects.get(rt.id);
+      if (!cur || cur.locked) return;
+
+      const rad = (rt.origRot * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const wx = (e.clientX - drag.startX) / zoom;
+      const wy = (e.clientY - drag.startY) / zoom;
+      // Rotate delta into local object frame
+      const ldx = wx * cos + wy * sin;
+      const ldy = -wx * sin + wy * cos;
+
+      let left = -rt.origW / 2;
+      let right = rt.origW / 2;
+      let top = -rt.origH / 2;
+      let bottom = rt.origH / 2;
+      if (rt.handle.includes("e")) right = Math.max(left + 44, rt.origW / 2 + ldx);
+      if (rt.handle.includes("w")) left = Math.min(right - 44, -rt.origW / 2 + ldx);
+      if (rt.handle.includes("s")) bottom = Math.max(top + 28, rt.origH / 2 + ldy);
+      if (rt.handle.includes("n")) top = Math.min(bottom - 28, -rt.origH / 2 + ldy);
+
+      const nw = rt.origRot === 0 && snapToGrid ? Math.max(40, snap(right - left)) : Math.round(right - left);
+      const nh = rt.origRot === 0 && snapToGrid ? Math.max(28, snap(bottom - top)) : Math.round(bottom - top);
+      const lcx = (left + right) / 2;
+      const lcy = (top + bottom) / 2;
+      const wcx = rt.origCX + (lcx * cos - lcy * sin);
+      const wcy = rt.origCY + (lcx * sin + lcy * cos);
+      const nx = rt.origRot === 0 && snapToGrid ? snap(wcx - nw / 2) : Math.round(wcx - nw / 2);
+      const ny = rt.origRot === 0 && snapToGrid ? snap(wcy - nh / 2) : Math.round(wcy - nh / 2);
+
+      docRef.current.transact(() => yObjects.set(rt.id, { ...cur, x: nx, y: ny, w: nw, h: nh }));
+      return;
+    }
+
+    if (drag.mode === "rotate" && drag.rotateTarget && docRef.current && canEdit) {
+      const rt = drag.rotateTarget;
+      const pos = toWorld(e.clientX, e.clientY);
+      let deg = (Math.atan2(pos.y - rt.cy, pos.x - rt.cx) * 180) / Math.PI + 90;
+      if (deg < 0) deg += 360;
+      if (e.shiftKey) deg = Math.round(deg / 15) * 15;
+      else {
+        for (const cardinal of [0, 90, 180, 270, 360]) {
+          if (Math.abs(deg - cardinal) < 4) {
+            deg = cardinal % 360;
+            break;
+          }
+        }
       }
-      if (drag.handle.includes("n")) {
-        const nextH = Math.max(48, snap(h - dy));
-        y = snap(y + (h - nextH));
-        h = nextH;
-      }
-      docRef.current.transact(() => {
-        yObjects.set(drag.objId!, { ...current, x, y, w, h });
-      });
+      const yObjects = docRef.current.getMap<BoardObject>("objects");
+      const cur = yObjects.get(rt.id);
+      if (cur) docRef.current.transact(() => yObjects.set(rt.id, { ...cur, rotation: Math.round(deg) % 360 }));
     }
   };
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (e: React.MouseEvent) => {
+    const drag = dragRef.current;
+    if (drag?.mode === "marquee" && marquee && marquee.w > 4 && marquee.h > 4) {
+      const hit = allVisibleBoxes
+        .filter((o) => o.x < marquee.x + marquee.w && o.x + o.w > marquee.x && o.y < marquee.y + marquee.h && o.y + o.h > marquee.y)
+        .map((o) => o.id);
+      setSelectedIds((prev) => (e.shiftKey ? Array.from(new Set([...prev, ...hit])) : hit));
+    }
+    if (drag?.mode === "arrow" && drag.arrowFromId) {
+      const p = toWorld(e.clientX, e.clientY);
+      const target = [...allVisibleBoxes]
+        .reverse()
+        .find((o) => o.id !== drag.arrowFromId && p.x >= o.x - 8 && p.x <= o.x + o.w + 8 && p.y >= o.y - 8 && p.y <= o.y + o.h + 8);
+      if (target) createConnector(drag.arrowFromId, target.id);
+    }
     dragRef.current = null;
+    setMarquee(null);
+    setGuides([]);
+    setArrowPreview(null);
   };
 
-  const updateCommentText = (id: string, text: string) => {
-    if (!canComment) return;
-    const yComments = docRef.current?.getMap<CommentPin>("comments");
-    const current = yComments?.get(id);
-    if (!current || !yComments) return;
-    docRef.current?.transact(() => {
-      yComments.set(id, { ...current, text });
+  const handleWheel = (e: React.WheelEvent) => {
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const nextZoom = Math.min(3, Math.max(0.25, zoom - e.deltaY * 0.0015));
+      // Zoom smoothly around cursor
+      const wx = (e.clientX - pan.x) / zoom;
+      const wy = (e.clientY - pan.y) / zoom;
+      setZoom(nextZoom);
+      setPan({ x: e.clientX - wx * nextZoom, y: e.clientY - wy * nextZoom });
+    } else {
+      // Smooth Figma/Canva wheel panning
+      setPan((prev) => ({ x: prev.x - e.deltaX, y: prev.y - e.deltaY }));
+    }
+  };
+
+  const openContextMenu = (e: React.MouseEvent, targetId: string | null) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (targetId && !selectedIds.includes(targetId)) setSelectedIds([targetId]);
+    setContextMenu({
+      x: Math.min(window.innerWidth - 200, e.clientX),
+      y: Math.min(window.innerHeight - 280, e.clientY),
+      targetId,
     });
   };
 
-  const resolveComment = (id: string) => {
-    if (!canComment) return;
-    docRef.current?.transact(() => {
-      docRef.current?.getMap<CommentPin>("comments").delete(id);
-    });
-    if (openCommentId === id) setOpenCommentId(null);
+  // Fresh ref for global keyboard shortcuts
+  const stateRef = useRef({
+    canEdit,
+    canComment,
+    selectedIds,
+    editingId,
+    objects,
+    presentMode,
+    deleteIds,
+    copySelected,
+    pasteClipboard,
+    duplicateSelected,
+    zoomToFit,
+  });
+  stateRef.current = {
+    canEdit,
+    canComment,
+    selectedIds,
+    editingId,
+    objects,
+    presentMode,
+    deleteIds,
+    copySelected,
+    pasteClipboard,
+    duplicateSelected,
+    zoomToFit,
   };
 
-  // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const s = stateRef.current;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCmdOpen((v) => !v);
@@ -1038,105 +1211,128 @@ export default function App() {
         return;
       }
 
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT")) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") {
+        if (e.key === "Escape") {
+          (e.target as HTMLElement).blur();
+          setEditingId(null);
+        }
+        return;
+      }
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        setSpaceHeld(true);
+        return;
+      }
+
+      if (e.key === "Escape") {
+        if (s.presentMode) setPresentMode(false);
+        setCmdOpen(false);
+        setHistoryOpen(false);
+        setExportOpen(false);
+        setNotifOpen(false);
+        setContextMenu(null);
+        setArrowStartId(null);
+        setEditingId(null);
+        setTool("select");
+        setSelectedIds([]);
+        setOpenCommentId(null);
+        return;
+      }
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
-        if (!canEdit) return;
+        if (!s.canEdit) return;
         e.preventDefault();
         if (e.shiftKey) undoRef.current?.redo();
         else undoRef.current?.undo();
         return;
       }
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d") {
-        if (!canEdit || !selectedId) return;
-        e.preventDefault();
-        duplicateSelected();
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c") {
+        if (s.selectedIds.length > 0) s.copySelected();
         return;
       }
 
-      if ((e.key === "Delete" || e.key === "Backspace") && selectedId && canEdit) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") {
+        if (s.canEdit) {
+          e.preventDefault();
+          s.pasteClipboard();
+        }
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d") {
+        if (!s.canEdit || s.selectedIds.length === 0) return;
         e.preventDefault();
-        deleteSelected();
+        s.duplicateSelected();
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        setSelectedIds(s.objects.filter((o) => o.type !== "connector" && !o.hidden).map((o) => o.id));
+        return;
+      }
+
+      if ((e.key === "Delete" || e.key === "Backspace") && s.selectedIds.length > 0 && s.canEdit) {
+        e.preventDefault();
+        s.deleteIds(s.selectedIds);
+        return;
+      }
+
+      // Precision arrow-key nudging (1px, or 10px with Shift)
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && s.selectedIds.length > 0 && s.canEdit) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        const yObjects = docRef.current?.getMap<BoardObject>("objects");
+        if (!yObjects || !docRef.current) return;
+        docRef.current.transact(() => {
+          s.selectedIds.forEach((id) => {
+            const cur = yObjects.get(id);
+            if (cur && !cur.locked && cur.type !== "connector") {
+              yObjects.set(id, { ...cur, x: cur.x + dx, y: cur.y + dy });
+            }
+          });
+        });
         return;
       }
 
       if (e.key === "0") {
-        zoomToFit();
+        s.zoomToFit();
         return;
       }
 
-      if (e.key === "Escape") {
-        setCmdOpen(false);
-        setTemplatesOpen(false);
-        setHistoryOpen(false);
-        setExportOpen(false);
-        setNotifOpen(false);
-        setArrowStartId(null);
-        setTool("select");
-        setSelectedId(null);
-        setOpenCommentId(null);
-        return;
-      }
+      const k = e.key.toLowerCase();
+      if (k === "v") setTool("select");
+      else if (k === "h") setTool("hand");
+      else if (k === "a" && s.canEdit) setTool("arrow");
+      else if (k === "c" && s.canComment) setTool("comment");
+    };
 
-      const keyMap: Record<string, Tool> = {
-        v: "select",
-        s: "sticky",
-        r: "rect",
-        o: "ellipse",
-        t: "text",
-        f: "frame",
-        a: "arrow",
-        c: "comment",
-      };
-      const next = keyMap[e.key.toLowerCase()];
-      if (!next) return;
-      if (next === "comment" && !canComment) return;
-      if (next !== "select" && next !== "comment" && !canEdit) return;
-      setTool(next);
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") setSpaceHeld(false);
     };
 
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [canEdit, canComment, selectedId, objects]);
-
-  const tools: { id: Tool; icon: React.ReactNode; label: string; enabled: boolean }[] = [
-    { id: "select", icon: <MousePointer2 size={18} />, label: "Select (V)", enabled: true },
-    { id: "sticky", icon: <StickyNote size={18} />, label: "Sticky (S)", enabled: canEdit },
-    { id: "rect", icon: <Square size={18} />, label: "Rect (R)", enabled: canEdit },
-    { id: "ellipse", icon: <Circle size={18} />, label: "Ellipse (O)", enabled: canEdit },
-    { id: "arrow", icon: <MoveRight size={18} />, label: "Connect Arrow (A)", enabled: canEdit },
-    { id: "text", icon: <Type size={18} />, label: "Text (T)", enabled: canEdit },
-    { id: "frame", icon: <Frame size={18} />, label: "Frame (F)", enabled: canEdit },
-    { id: "comment", icon: <MessageSquare size={18} />, label: "Comment (C)", enabled: canComment },
-  ];
-
-  const nodesById = useMemo(() => {
-    const map = new Map<string, BoardObject>();
-    objects.forEach((o) => map.set(o.id, o));
-    return map;
-  }, [objects]);
-
-  const sortedNodes = useMemo(() => {
-    return objects
-      .filter((o) => o.type !== "connector")
-      .sort((a, b) => {
-        if (a.type === "frame" && b.type !== "frame") return -1;
-        if (a.type !== "frame" && b.type === "frame") return 1;
-        return (a.zIndex || 0) - (b.zIndex || 0);
-      });
-  }, [objects]);
-
-  const connectors = useMemo(() => objects.filter((o) => o.type === "connector"), [objects]);
-  const activePeers = Object.values(remoteCursors);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, []);
 
   const commands = useMemo(() => {
     const list = [
+      { id: "present", label: "Enter Presentation Mode", action: () => { setPresentMode(true); setTimeout(zoomToFit, 50); } },
       { id: "history", label: "Open Version History (Auto-saved)", action: () => { setHistoryOpen(true); fetchVersions(); } },
       { id: "clear", label: "Clear / Reset Entire Board", action: clearBoard, disabled: !canEdit },
-      { id: "layout", label: "Auto-Layout: Clean Up Overlapping Nodes", action: autoLayoutBoard, disabled: !canEdit },
-      { id: "tpl", label: "Open Starter Templates...", action: () => setTemplatesOpen(true), disabled: !canEdit },
+      { id: "layout", label: "Auto-Layout: Clean Up Nodes", action: autoLayoutBoard, disabled: !canEdit },
+      { id: "tpl", label: "Browse Templates Panel", action: () => setSidebarTab("templates") },
+      { id: "layers", label: "Open Layers Panel", action: () => setSidebarTab("layers") },
+      { id: "selectall", label: "Select All Objects (Ctrl+A)", action: () => setSelectedIds(allVisibleBoxes.map((o) => o.id)) },
       { id: "theme", label: darkMode ? "Switch to Light Mode" : "Switch to Dark Mode", action: () => setDarkMode((v) => !v) },
       { id: "fit", label: "Zoom to Fit All Objects (0)", action: zoomToFit },
       { id: "grid", label: snapToGrid ? "Disable Snap-to-Grid" : "Enable Snap-to-Grid", action: () => setSnapToGrid((v) => !v) },
@@ -1151,25 +1347,24 @@ export default function App() {
     if (!cmdQuery.trim()) return list;
     const q = cmdQuery.toLowerCase();
     return list.filter((c) => c.label.toLowerCase().includes(q));
-  }, [darkMode, snapToGrid, canEdit, cmdQuery, objects]);
+  }, [darkMode, snapToGrid, canEdit, cmdQuery, allVisibleBoxes]);
 
   const minimap = useMemo(() => {
-    const W = 164;
-    const H = 104;
-    const boxes = objects.filter((o) => o.type !== "connector");
-    const allX = boxes.length ? boxes.flatMap((o) => [o.x, o.x + o.w]) : [0, 1200];
-    const allY = boxes.length ? boxes.flatMap((o) => [o.y, o.y + o.h]) : [0, 800];
+    const W = 152;
+    const H = 96;
+    const allX = allVisibleBoxes.length ? allVisibleBoxes.flatMap((o) => [o.x, o.x + o.w]) : [0, 1200];
+    const allY = allVisibleBoxes.length ? allVisibleBoxes.flatMap((o) => [o.y, o.y + o.h]) : [0, 800];
     const minX = Math.min(...allX, -pan.x / zoom) - 100;
     const minY = Math.min(...allY, -pan.y / zoom) - 100;
     const maxX = Math.max(...allX, (-pan.x + window.innerWidth) / zoom) + 100;
     const maxY = Math.max(...allY, (-pan.y + window.innerHeight) / zoom) + 100;
     const scale = Math.min(W / Math.max(1, maxX - minX), H / Math.max(1, maxY - minY));
     return { W, H, minX, minY, scale };
-  }, [objects, pan, zoom]);
+  }, [allVisibleBoxes, pan, zoom]);
 
   const panelClass = darkMode
-    ? "bg-slate-900/92 border-slate-700/80 text-slate-100"
-    : "bg-white/92 border-slate-200/90 text-slate-800";
+    ? "bg-slate-900/95 border-slate-700/80 text-slate-100"
+    : "bg-white/95 border-slate-200 text-slate-800";
 
   const resizeHandles: { h: ResizeHandle; cls: string }[] = [
     { h: "nw", cls: "-top-1.5 -left-1.5 cursor-nwse-resize" },
@@ -1182,359 +1377,545 @@ export default function App() {
     { h: "w", cls: "top-1/2 -left-1.5 -translate-y-1/2 cursor-ew-resize" },
   ];
 
+  const activePeers = Object.values(remoteCursors);
+  const singleSelectedId = selectedIds.length === 1 ? selectedIds[0] : null;
+  const minimapLeft = presentMode ? 16 : sidebarTab ? 328 : 72;
+
+  const renderNode = (obj: BoardObject) => {
+    const isSelected = selectedIds.includes(obj.id);
+    const isSingle = singleSelectedId === obj.id;
+    const isEditing = editingId === obj.id;
+    const isArrowStart = arrowStartId === obj.id;
+    const isDiamond = obj.shapeKind === "diamond";
+    const fill = obj.color || COLORS[obj.type];
+    const strokeW = resolveStrokeWidth(obj);
+    const strokeS = resolveStrokeStyle(obj);
+    const strokeCol = obj.strokeColor || (obj.type === "frame" ? "#94A3B8" : "rgba(15,23,42,0.16)");
+    const radius = resolveRadius(obj);
+    const fontSize = resolveFontSize(obj);
+    const fontFamily = resolveFontFamilyCss(obj);
+    const textCol = resolveTextColor(obj, darkMode);
+    const opacity = typeof obj.opacity === "number" ? obj.opacity : 1;
+    const align = obj.type === "frame" ? "left" : obj.align || "center";
+    const textDeco = [obj.underline ? "underline" : "", obj.strikethrough ? "line-through" : ""].filter(Boolean).join(" ");
+
+    const anchorDots: { side: Side; cls: string }[] = [
+      { side: "top", cls: "-top-2.5 left-1/2 -translate-x-1/2" },
+      { side: "right", cls: "top-1/2 -right-2.5 -translate-y-1/2" },
+      { side: "bottom", cls: "-bottom-2.5 left-1/2 -translate-x-1/2" },
+      { side: "left", cls: "top-1/2 -left-2.5 -translate-y-1/2" },
+    ];
+
+    return (
+      <div
+        key={obj.id}
+        onMouseDown={(e) => handleNodeMouseDown(e, obj)}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          if (!canEdit || obj.locked) return;
+          setSelectedIds([obj.id]);
+          setEditingId(obj.id);
+        }}
+        onContextMenu={(e) => openContextMenu(e, obj.id)}
+        style={{
+          left: obj.x,
+          top: obj.y,
+          width: obj.w,
+          height: obj.h,
+          opacity,
+          transform: obj.rotation ? `rotate(${obj.rotation}deg)` : undefined,
+          backgroundColor: isDiamond ? "transparent" : fill,
+          borderRadius: isDiamond ? 0 : radius,
+          borderStyle: isDiamond ? "none" : strokeS === "none" ? "none" : strokeS,
+          borderWidth: isDiamond ? 0 : strokeW,
+          borderColor: strokeCol,
+        }}
+        className={`group absolute flex transition-shadow ${
+          tool === "hand" || spaceHeld
+            ? "cursor-grab"
+            : tool === "arrow"
+            ? "cursor-crosshair"
+            : isEditing
+            ? "cursor-text"
+            : canEdit && !obj.locked
+            ? "cursor-move"
+            : "cursor-default"
+        } ${obj.type === "frame" ? "items-start justify-start p-3" : "items-center justify-center p-3"} ${
+          obj.type === "text" || isDiamond ? "" : obj.type === "sticky" ? "shadow-md" : "shadow-sm"
+        } ${isSelected || isArrowStart ? "ring-2 ring-indigo-500 ring-offset-0" : ""}`}
+      >
+        {/* Crisp SVG polygon for Diamond decision nodes */}
+        {isDiamond && (
+          <svg
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            className="absolute inset-0 w-full h-full pointer-events-none drop-shadow-sm"
+          >
+            <polygon
+              points="50,2 98,50 50,98 2,50"
+              fill={fill}
+              stroke={strokeS === "none" ? "none" : strokeCol}
+              strokeWidth={strokeW}
+              vectorEffect="non-scaling-stroke"
+              strokeDasharray={strokeS === "dashed" ? "6 4" : undefined}
+            />
+          </svg>
+        )}
+
+        {obj.locked && <Lock size={12} className="absolute top-1.5 right-1.5 text-slate-600 opacity-70 pointer-events-none" />}
+
+        {/* View Mode vs Double-Click Edit Mode */}
+        {isEditing ? (
+          <textarea
+            autoFocus
+            value={obj.text}
+            onChange={(e) => patchObject(obj.id, { text: e.target.value })}
+            onBlur={() => setEditingId(null)}
+            onMouseDown={(e) => e.stopPropagation()}
+            style={{
+              fontFamily,
+              fontSize,
+              color: textCol,
+              fontWeight: obj.bold ? 700 : 500,
+              fontStyle: obj.italic ? "italic" : "normal",
+              textDecoration: textDeco || "none",
+              textAlign: align,
+            }}
+            className={`relative z-10 w-full h-full bg-transparent resize-none outline-none leading-snug ${
+              obj.type === "frame" ? "uppercase tracking-wider" : ""
+            }`}
+          />
+        ) : (
+          <div
+            style={{
+              fontFamily,
+              fontSize,
+              color: textCol,
+              fontWeight: obj.bold ? 700 : 500,
+              fontStyle: obj.italic ? "italic" : "normal",
+              textDecoration: textDeco || "none",
+              textAlign: align,
+            }}
+            className={`relative z-10 w-full whitespace-pre-wrap break-words pointer-events-none leading-snug ${
+              obj.type === "frame" ? "uppercase tracking-wider" : ""
+            }`}
+          >
+            {obj.text}
+          </div>
+        )}
+
+        {/* 4-Side Hover Anchor Dots (Drag to Connect Curved Arrow) */}
+        {canEdit && !isEditing && !presentMode && obj.type !== "frame" && obj.type !== "text" &&
+          anchorDots.map((dot) => (
+            <button
+              key={dot.side}
+              type="button"
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                const start = getSideAnchor(obj, dot.side);
+                setArrowPreview({ x1: start.x, y1: start.y, x2: start.x, y2: start.y });
+                dragRef.current = {
+                  mode: "arrow",
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  arrowFromId: obj.id,
+                };
+              }}
+              title="Drag to connect arrow"
+              className={`absolute w-3.5 h-3.5 rounded-full bg-indigo-500 border-2 border-white shadow opacity-0 group-hover:opacity-100 hover:scale-125 transition-opacity z-20 cursor-crosshair ${dot.cls}`}
+            />
+          ))}
+
+        {/* Rotation Handle (Single Selected) */}
+        {isSingle && canEdit && !obj.locked && !presentMode && (
+          <div
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              dragRef.current = {
+                mode: "rotate",
+                startX: e.clientX,
+                startY: e.clientY,
+                rotateTarget: { id: obj.id, cx: obj.x + obj.w / 2, cy: obj.y + obj.h / 2 },
+              };
+            }}
+            className="absolute -top-8 left-1/2 -translate-x-1/2 flex flex-col items-center cursor-grab active:cursor-grabbing z-30"
+            title="Drag to rotate (hold Shift for 15° snap)"
+          >
+            <span className="w-5 h-5 rounded-full bg-white border-2 border-indigo-600 shadow flex items-center justify-center text-indigo-600">
+              <RotateCw size={10} />
+            </span>
+            <span className="w-px h-3 bg-indigo-500" />
+          </div>
+        )}
+
+        {/* 8-Way Resize Handles (Single Selected) */}
+        {isSingle && canEdit && !obj.locked && !presentMode &&
+          resizeHandles.map((rh) => (
+            <div
+              key={rh.h}
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                dragRef.current = {
+                  mode: "resize",
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  resizeTarget: {
+                    id: obj.id,
+                    handle: rh.h,
+                    origW: obj.w,
+                    origH: obj.h,
+                    origCX: obj.x + obj.w / 2,
+                    origCY: obj.y + obj.h / 2,
+                    origRot: obj.rotation || 0,
+                  },
+                };
+              }}
+              className={`absolute w-2.5 h-2.5 bg-white border-2 border-indigo-600 rounded-[2px] shadow z-30 ${rh.cls}`}
+            />
+          ))}
+      </div>
+    );
+  };
+
   return (
     <div
       className={`relative w-screen h-screen overflow-hidden select-none transition-colors duration-200 ${
-        darkMode ? "bg-slate-950 text-slate-100" : "bg-[#F8FAFC] text-slate-800"
+        darkMode ? "bg-slate-950 text-slate-100" : "bg-[#F4F6FA] text-slate-800"
       }`}
       onMouseDown={handleCanvasMouseDown}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
-      onWheel={(e) => {
-        if (e.ctrlKey || e.metaKey) {
-          e.preventDefault();
-          setZoom((z) => Math.min(3, Math.max(0.25, z - e.deltaY * 0.001)));
-        }
-      }}
+      onContextMenu={(e) => openContextMenu(e, null)}
+      onWheel={handleWheel}
       style={{
         backgroundImage: darkMode
-          ? "radial-gradient(rgba(148,163,184,0.22) 1px, transparent 1px)"
+          ? "radial-gradient(rgba(148,163,184,0.2) 1px, transparent 1px)"
           : "radial-gradient(#cbd5e1 1px, transparent 1px)",
         backgroundSize: `${24 * zoom}px ${24 * zoom}px`,
         backgroundPosition: `${pan.x}px ${pan.y}px`,
-        cursor: tool === "select" ? "grab" : "crosshair",
+        cursor: tool === "hand" || spaceHeld ? "grab" : tool === "comment" || tool === "arrow" ? "crosshair" : "default",
       }}
     >
-      {/* Top-Left Brand + Editable Title + Presence + RBAC */}
-      <div
-        className={`fixed top-4 left-4 z-20 flex items-center gap-2.5 backdrop-blur-md px-3.5 py-2 rounded-2xl shadow-lg border ${panelClass}`}
-      >
-        <div className="flex items-center gap-1.5 font-bold tracking-tight text-sm pr-1 border-r border-slate-500/20">
-          <span className="w-2.5 h-2.5 rounded-full bg-indigo-500 inline-block" />
-          Mirro
-        </div>
+      {/* Presentation Mode Exit Pill */}
+      {presentMode && (
+        <button
+          onClick={() => setPresentMode(false)}
+          className="fixed top-4 right-4 z-50 px-3.5 py-2 rounded-full bg-slate-900/85 text-white text-xs font-semibold shadow-lg hover:bg-slate-900 flex items-center gap-1.5 backdrop-blur"
+        >
+          <X size={14} /> Exit Presentation (Esc)
+        </button>
+      )}
 
-        <input
-          value={boardTitle}
-          onChange={(e) => setBoardTitle(e.target.value)}
-          className="bg-transparent outline-none text-xs font-semibold w-36 truncate hover:bg-slate-500/10 focus:bg-slate-500/10 px-1.5 py-0.5 rounded"
-          title="Rename board"
-        />
-
-        <span
-          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-            status === "live"
-              ? darkMode
-                ? "bg-emerald-500/20 text-emerald-300"
-                : "bg-emerald-100 text-emerald-700"
-              : "bg-amber-500/20 text-amber-500"
+      {/* Slim Canva / MS Word Fixed Top Header */}
+      {!presentMode && (
+        <header
+          onMouseDown={(e) => e.stopPropagation()}
+          className={`fixed top-0 left-0 right-0 z-40 h-12 px-3 border-b flex items-center justify-between gap-2 ${
+            darkMode ? "bg-slate-900 border-slate-800 text-slate-100" : "bg-white border-slate-200 text-slate-800"
           }`}
         >
-          {status === "live" ? "● Live" : "● Offline"}
-        </span>
-
-        <div className="flex items-center -space-x-1.5">
-          <div
-            title={`${meRef.current.name} (you - ${role})`}
-            className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white ring-2 ring-white/80"
-            style={{ backgroundColor: meRef.current.color }}
-          >
-            {meRef.current.name.slice(0, 1)}
-          </div>
-          {activePeers.map((p) => (
-            <div
-              key={p.userId}
-              title={p.name}
-              className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white ring-2 ring-white/80"
-              style={{ backgroundColor: p.color }}
-            >
-              {p.name.slice(0, 1)}
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 font-extrabold tracking-tight text-sm pr-2 border-r border-slate-500/20 shrink-0">
+              <span className="w-2.5 h-2.5 rounded-full bg-indigo-600 inline-block" />
+              Mirro
             </div>
-          ))}
-        </div>
-
-        {Object.keys(roleTokens).length > 0 && (
-          <div className={`flex items-center gap-0.5 p-0.5 rounded-lg ${darkMode ? "bg-slate-800" : "bg-slate-100"}`}>
-            {(["owner", "editor", "commenter", "viewer"] as Role[]).map((r) => (
-              <button
-                key={r}
-                onClick={() => switchRole(r)}
-                className={`px-2 py-0.5 rounded-md text-[10px] font-semibold capitalize transition ${
-                  role === r
-                    ? darkMode
-                      ? "bg-slate-600 text-white shadow-sm"
-                      : "bg-white text-slate-900 shadow-sm"
-                    : "opacity-60 hover:opacity-100"
-                }`}
-              >
-                {r}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Arrow Connection Helper Banner */}
-      {tool === "arrow" && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-30 bg-indigo-600 text-white px-4 py-1.5 rounded-full shadow-lg text-xs font-medium">
-          {arrowStartId
-            ? "Click the destination node to draw a smart arrow (Esc to cancel)"
-            : "Click the starting node to connect with a smart SVG arrow"}
-        </div>
-      )}
-
-      {/* Rich Floating Contextual Property Inspector */}
-      {selectedObj && selectedObj.type !== "connector" && canEdit && (
-        <div
-          onMouseDown={(e) => e.stopPropagation()}
-          className={`fixed top-16 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 backdrop-blur-md px-3 py-1.5 rounded-2xl shadow-xl border ${panelClass}`}
-        >
-          <div className="flex items-center gap-1">
-            {SWATCHES.map((hex) => (
-              <button
-                key={hex}
-                onClick={() => patchObject(selectedObj.id, { color: hex })}
-                style={{ backgroundColor: hex }}
-                className={`w-4 h-4 rounded-full border border-slate-400/50 transition hover:scale-110 ${
-                  selectedObj.color === hex ? "ring-2 ring-indigo-500 ring-offset-1" : ""
-                }`}
-                title="Change fill color"
-              />
-            ))}
-          </div>
-          <div className="h-4 w-px bg-slate-500/20 mx-0.5" />
-          {(["sm", "md", "lg"] as const).map((sz) => (
-            <button
-              key={sz}
-              onClick={() => patchObject(selectedObj.id, { fontSize: sz })}
-              className={`px-1.5 py-0.5 rounded text-[11px] font-semibold uppercase ${
-                (selectedObj.fontSize || "md") === sz ? "bg-indigo-600 text-white" : "hover:bg-indigo-500/15"
+            <input
+              value={boardTitle}
+              onChange={(e) => setBoardTitle(e.target.value)}
+              className="bg-transparent outline-none text-xs font-semibold w-40 truncate hover:bg-slate-500/10 focus:bg-slate-500/10 px-1.5 py-1 rounded"
+              title="Rename board"
+            />
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${
+                status === "live"
+                  ? darkMode
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "bg-emerald-100 text-emerald-700"
+                  : "bg-amber-500/20 text-amber-500"
               }`}
-              title={`Font size ${sz.toUpperCase()}`}
             >
-              {sz}
-            </button>
-          ))}
-          <button
-            onClick={() => patchObject(selectedObj.id, { bold: !selectedObj.bold })}
-            className={`p-1 rounded-lg ${selectedObj.bold ? "bg-indigo-600 text-white" : "hover:bg-indigo-500/15"}`}
-            title="Toggle Bold"
-          >
-            <Bold size={13} />
-          </button>
-          <button
-            onClick={() =>
-              patchObject(selectedObj.id, { align: selectedObj.align === "left" ? "center" : "left" })
-            }
-            className="p-1 rounded-lg hover:bg-indigo-500/15"
-            title="Toggle Text Alignment"
-          >
-            {selectedObj.align === "left" ? <AlignLeft size={13} /> : <AlignCenter size={13} />}
-          </button>
-          <div className="h-4 w-px bg-slate-500/20 mx-0.5" />
-          <button onClick={() => shiftLayer(1)} className="p-1 rounded-lg hover:bg-indigo-500/15" title="Bring Forward">
-            <ArrowUp size={13} />
-          </button>
-          <button onClick={() => shiftLayer(-1)} className="p-1 rounded-lg hover:bg-indigo-500/15" title="Send Back">
-            <ArrowDown size={13} />
-          </button>
-          <button onClick={duplicateSelected} className="p-1 rounded-lg hover:bg-indigo-500/15" title="Duplicate (Ctrl+D)">
-            <Copy size={13} />
-          </button>
-          <button
-            onClick={() => patchObject(selectedObj.id, { locked: !selectedObj.locked })}
-            className={`p-1 rounded-lg ${selectedObj.locked ? "bg-amber-500/20 text-amber-500" : "hover:bg-indigo-500/15"}`}
-            title={selectedObj.locked ? "Unlock" : "Lock"}
-          >
-            {selectedObj.locked ? <Lock size={13} /> : <Unlock size={13} />}
-          </button>
-          <button
-            onClick={deleteSelected}
-            disabled={selectedObj.locked}
-            className="p-1 rounded-lg text-red-500 hover:bg-red-500/15 disabled:opacity-30"
-            title="Delete (Del)"
-          >
-            <Trash2 size={13} />
-          </button>
-        </div>
-      )}
-
-      {/* Top-Right Studio Actions (Cleaned up: Drafts merged into Auto-History) */}
-      <div className="fixed top-4 right-4 z-30 flex items-center gap-1.5">
-        {canEdit && (
-          <>
-            <button
-              onClick={() => setTemplatesOpen(true)}
-              className={`flex items-center gap-1 backdrop-blur-md px-2.5 py-2 rounded-xl shadow border text-xs font-medium transition hover:border-indigo-400 ${panelClass}`}
-              title="Starter Templates"
-            >
-              <LayoutTemplate size={14} />
-              Templates
-            </button>
-            <button
-              onClick={clearBoard}
-              className="flex items-center gap-1 px-2.5 py-2 rounded-xl shadow border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 text-xs font-semibold transition"
-              title="Clear board (auto-saves a snapshot first)"
-            >
-              Clear
-            </button>
-          </>
-        )}
-
-        <button
-          onClick={() => {
-            setHistoryOpen(true);
-            fetchVersions();
-          }}
-          className={`flex items-center gap-1 backdrop-blur-md px-2.5 py-2 rounded-xl shadow border text-xs font-medium transition hover:border-indigo-400 ${panelClass}`}
-          title="Automatic Server Version History & Named Pins"
-        >
-          <History size={14} />
-          History
-        </button>
-
-        {/* Notifications & @Mentions Bell */}
-        <div className="relative">
-          <button
-            onClick={() => {
-              setNotifOpen((v) => !v);
-              setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-            }}
-            className={`relative p-2 rounded-xl shadow border backdrop-blur-md transition hover:border-indigo-400 ${panelClass}`}
-            title="Mentions & Notifications"
-          >
-            <Bell size={15} />
-            {unreadCount > 0 && (
-              <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center">
-                {unreadCount}
-              </span>
-            )}
-          </button>
-
-          {notifOpen && (
-            <div
-              onMouseDown={(e) => e.stopPropagation()}
-              className={`absolute right-0 mt-2 w-72 rounded-2xl shadow-2xl border p-3 flex flex-col gap-2 z-50 ${panelClass}`}
-            >
-              <div className="flex items-center justify-between border-b border-slate-500/20 pb-1.5">
-                <span className="text-xs font-bold">Notifications & @Mentions</span>
-                <button onClick={() => setNotifOpen(false)} className="opacity-50 hover:opacity-100">
-                  <X size={14} />
-                </button>
+              {status === "live" ? "● Live" : "● Offline"}
+            </span>
+            <div className="hidden md:flex items-center -space-x-1.5 shrink-0">
+              <div
+                title={`${meRef.current.name} (you - ${role})`}
+                className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white ring-2 ring-white/80"
+                style={{ backgroundColor: meRef.current.color }}
+              >
+                {meRef.current.name.slice(0, 1)}
               </div>
-              {notifications.length === 0 ? (
-                <p className="text-[11px] opacity-60 py-4 text-center">
-                  No mentions yet. Type <strong>@owner</strong> or <strong>@name</strong> inside any comment pin.
-                </p>
-              ) : (
-                <div className="max-h-60 overflow-y-auto flex flex-col gap-1.5">
-                  {notifications.map((n) => (
-                    <button
-                      key={n.id}
-                      onClick={() => {
-                        setOpenCommentId(n.commentId);
-                        setNotifOpen(false);
-                      }}
-                      className={`text-left p-2 rounded-xl border text-[11px] hover:border-indigo-500 transition ${
-                        darkMode ? "bg-slate-800/80 border-slate-700" : "bg-slate-50 border-slate-200"
-                      }`}
-                    >
-                      <div className="flex justify-between font-semibold mb-0.5">
-                        <span>{n.author}</span>
-                        <span className="opacity-50">{n.time}</span>
-                      </div>
-                      <div className="opacity-80 line-clamp-2">{n.text}</div>
-                    </button>
-                  ))}
+              {activePeers.map((p) => (
+                <div
+                  key={p.userId}
+                  title={p.name}
+                  className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white ring-2 ring-white/80"
+                  style={{ backgroundColor: p.color }}
+                >
+                  {p.name.slice(0, 1)}
+                </div>
+              ))}
+            </div>
+            {Object.keys(roleTokens).length > 0 && (
+              <div className={`hidden lg:flex items-center gap-0.5 p-0.5 rounded-lg shrink-0 ${darkMode ? "bg-slate-800" : "bg-slate-100"}`}>
+                {(["owner", "editor", "commenter", "viewer"] as Role[]).map((r) => (
+                  <button
+                    key={r}
+                    onClick={() => switchRole(r)}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold capitalize transition ${
+                      role === r
+                        ? darkMode
+                          ? "bg-slate-600 text-white shadow-sm"
+                          : "bg-white text-slate-900 shadow-sm"
+                        : "opacity-60 hover:opacity-100"
+                    }`}
+                  >
+                    {r}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {canEdit && (
+              <button
+                onClick={clearBoard}
+                className="px-2.5 py-1.5 rounded-lg border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 text-red-500 text-[11px] font-semibold transition"
+                title="Clear board (auto-saves snapshot)"
+              >
+                Clear
+              </button>
+            )}
+            <button
+              onClick={() => { setHistoryOpen(true); fetchVersions(); }}
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium hover:border-indigo-400 transition ${
+                darkMode ? "border-slate-700 hover:bg-slate-800" : "border-slate-200 hover:bg-slate-50"
+              }`}
+              title="Auto-saved Version History & Named Pins"
+            >
+              <History size={13} />
+              <span className="hidden sm:inline">History</span>
+            </button>
+
+            <div className="relative">
+              <button
+                onClick={() => {
+                  setNotifOpen((v) => !v);
+                  setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+                }}
+                className={`relative p-1.5 rounded-lg border hover:border-indigo-400 transition ${
+                  darkMode ? "border-slate-700" : "border-slate-200"
+                }`}
+                title="Notifications & @Mentions"
+              >
+                <Bell size={14} />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+              {notifOpen && (
+                <div className={`absolute right-0 mt-2 w-72 rounded-2xl shadow-2xl border p-3 flex flex-col gap-2 z-50 ${panelClass}`}>
+                  <div className="flex items-center justify-between border-b border-slate-500/20 pb-1.5">
+                    <span className="text-xs font-bold">Notifications & @Mentions</span>
+                    <button onClick={() => setNotifOpen(false)} className="opacity-50 hover:opacity-100"><X size={14} /></button>
+                  </div>
+                  {notifications.length === 0 ? (
+                    <p className="text-[11px] opacity-60 py-4 text-center">No mentions yet. Type <strong>@owner</strong> in a comment.</p>
+                  ) : (
+                    <div className="max-h-60 overflow-y-auto flex flex-col gap-1.5">
+                      {notifications.map((n) => (
+                        <button
+                          key={n.id}
+                          onClick={() => { setOpenCommentId(n.commentId); setNotifOpen(false); }}
+                          className={`text-left p-2 rounded-xl border text-[11px] hover:border-indigo-500 ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+                        >
+                          <div className="flex justify-between font-semibold mb-0.5">
+                            <span>{n.author}</span>
+                            <span className="opacity-50">{n.time}</span>
+                          </div>
+                          <div className="opacity-80 line-clamp-2">{n.text}</div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
-          )}
-        </div>
 
-        <button
-          onClick={() => {
-            setCmdOpen(true);
-            setCmdQuery("");
-          }}
-          className={`flex items-center gap-1 backdrop-blur-md px-2.5 py-2 rounded-xl shadow border text-xs font-medium transition hover:border-indigo-400 ${panelClass}`}
-          title="Command Palette (Ctrl+K)"
-        >
-          <Command size={13} />K
-        </button>
-        <button
-          onClick={() => setDarkMode((v) => !v)}
-          className={`p-2 rounded-xl shadow border backdrop-blur-md transition hover:border-indigo-400 ${panelClass}`}
-          title="Toggle Dark Mode"
-        >
-          {darkMode ? <Sun size={15} /> : <Moon size={15} />}
-        </button>
-        <button
-          onClick={() => setAiOpen((v) => !v)}
-          disabled={!canEdit}
-          className="flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-2 rounded-xl shadow-lg font-semibold text-xs transition disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          <Sparkles size={15} />
-          AI Studio
-        </button>
-      </div>
-
-      {/* Templates Modal */}
-      {templatesOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4"
-          onMouseDown={() => setTemplatesOpen(false)}
-        >
-          <div
-            onMouseDown={(e) => e.stopPropagation()}
-            className={`w-full max-w-lg rounded-2xl shadow-2xl border p-5 flex flex-col gap-4 ${panelClass}`}
-          >
-            <div className="flex items-center justify-between">
-              <h2 className="font-bold text-base">Choose a Starter Template</h2>
-              <button onClick={() => setTemplatesOpen(false)} className="opacity-50 hover:opacity-100">
-                <X size={18} />
-              </button>
-            </div>
-            <div className="grid grid-cols-3 gap-3">
-              {[
-                { id: "architecture" as const, title: "Microservices", desc: "Client, Gateway, Queue & DB with smart arrows" },
-                { id: "retro" as const, title: "Sprint Retro", desc: "3 labeled frames for Went Well / Improve / Actions" },
-                { id: "roadmap" as const, title: "Product Roadmap", desc: "Now / Next / Later timeline layout" },
-              ].map((tpl) => (
-                <button
-                  key={tpl.id}
-                  onClick={() => applyTemplate(tpl.id)}
-                  className={`text-left p-3 rounded-xl border transition hover:border-indigo-500 hover:shadow-md ${
-                    darkMode ? "bg-slate-800/80 border-slate-700" : "bg-slate-50 border-slate-200"
-                  }`}
-                >
-                  <div className="font-semibold text-xs mb-1">{tpl.title}</div>
-                  <div className="text-[11px] opacity-65 leading-snug">{tpl.desc}</div>
-                </button>
-              ))}
-            </div>
+            <button
+              onClick={() => { setCmdOpen(true); setCmdQuery(""); }}
+              className={`flex items-center gap-0.5 px-2 py-1.5 rounded-lg border text-[11px] font-medium hover:border-indigo-400 transition ${
+                darkMode ? "border-slate-700" : "border-slate-200"
+              }`}
+              title="Command Palette (Ctrl+K)"
+            >
+              <Command size={12} />K
+            </button>
+            <button
+              onClick={() => { setPresentMode(true); setTimeout(zoomToFit, 50); }}
+              className={`p-1.5 rounded-lg border hover:border-indigo-400 transition ${darkMode ? "border-slate-700" : "border-slate-200"}`}
+              title="Presentation Mode"
+            >
+              <Play size={14} />
+            </button>
+            <button
+              onClick={() => setDarkMode((v) => !v)}
+              className={`p-1.5 rounded-lg border hover:border-indigo-400 transition ${darkMode ? "border-slate-700" : "border-slate-200"}`}
+              title="Toggle Dark Mode"
+            >
+              {darkMode ? <Sun size={14} /> : <Moon size={14} />}
+            </button>
+            <button
+              onClick={() => setAiOpen((v) => !v)}
+              disabled={!canEdit}
+              className="flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg shadow font-semibold text-[11px] transition disabled:opacity-40"
+            >
+              <Sparkles size={13} />
+              AI Studio
+            </button>
           </div>
+        </header>
+      )}
+
+      {/* Permanent Formatting Ribbon */}
+      {!presentMode && (
+        <StudioRibbon
+          darkMode={darkMode}
+          canEdit={canEdit}
+          selectedObjs={selectedObjs}
+          snapToGrid={snapToGrid}
+          onToggleGrid={() => setSnapToGrid((v) => !v)}
+          onZoomToFit={zoomToFit}
+          onPatchSelected={patchSelected}
+          onAlign={alignSelected}
+          onShiftLayer={shiftLayerBulk}
+          onDuplicate={duplicateSelected}
+          onDelete={() => deleteIds(selectedIds)}
+        />
+      )}
+
+      {/* Collapsible Left Studio Rail */}
+      {!presentMode && (
+        <StudioSidebar
+          darkMode={darkMode}
+          role={role}
+          canEdit={canEdit}
+          canComment={canComment}
+          tool={tool}
+          onSetTool={(t) => { setTool(t); setArrowStartId(null); }}
+          activeTab={sidebarTab}
+          onSetTab={setSidebarTab}
+          objects={objects}
+          selectedIds={selectedIds}
+          onSelectLayer={(id, additive) =>
+            setSelectedIds((prev) =>
+              additive ? (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]) : [id]
+            )
+          }
+          onToggleHidden={(id) => {
+            const o = nodesById.get(id);
+            if (o) patchObject(id, { hidden: !o.hidden });
+          }}
+          onToggleLock={(id) => {
+            const o = nodesById.get(id);
+            if (o) patchObject(id, { locked: !o.locked });
+          }}
+          onStepLayer={stepSingleLayer}
+          onDeleteLayer={(id) => deleteIds([id])}
+          onInsertObject={insertObjectAtCenter}
+          onApplyTemplate={applyTemplate}
+          onUndo={() => undoRef.current?.undo()}
+          onRedo={() => undoRef.current?.redo()}
+        />
+      )}
+
+      {/* Arrow Mode Helper Banner */}
+      {tool === "arrow" && !presentMode && (
+        <div className="fixed top-28 left-1/2 -translate-x-1/2 z-40 bg-indigo-600 text-white px-4 py-1.5 rounded-full shadow-lg text-xs font-medium pointer-events-none">
+          {arrowStartId
+            ? "Click destination node to connect arrow (Esc to cancel)"
+            : "Click starting node, OR just hover any node and drag its blue edge dot"}
         </div>
       )}
 
-      {/* Smart Automatic Version History Modal (M4) */}
-      {historyOpen && (
+      {/* Right-Click Context Menu */}
+      {contextMenu && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4"
-          onMouseDown={() => setHistoryOpen(false)}
+          onMouseDown={(e) => e.stopPropagation()}
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          className={`fixed z-50 w-48 rounded-xl shadow-2xl border p-1.5 flex flex-col gap-0.5 text-xs ${panelClass}`}
         >
-          <div
-            onMouseDown={(e) => e.stopPropagation()}
-            className={`w-full max-w-md rounded-2xl shadow-2xl border p-5 flex flex-col gap-3 ${panelClass}`}
-          >
+          {contextMenu.targetId ? (
+            <>
+              <button onClick={() => { copySelected(); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                <Copy size={13} /> Copy <span className="ml-auto opacity-50 text-[10px]">Ctrl+C</span>
+              </button>
+              {canEdit && (
+                <>
+                  <button onClick={() => { duplicateSelected(); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                    <Plus size={13} /> Duplicate <span className="ml-auto opacity-50 text-[10px]">Ctrl+D</span>
+                  </button>
+                  <button onClick={() => { shiftLayerBulk("front"); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                    <ArrowUp size={13} /> Bring to Front
+                  </button>
+                  <button onClick={() => { shiftLayerBulk("back"); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                    <ArrowDown size={13} /> Send to Back
+                  </button>
+                  <div className="h-px bg-slate-500/20 my-0.5" />
+                  <button
+                    onClick={() => {
+                      const o = nodesById.get(contextMenu.targetId!);
+                      if (o) patchSelected({ locked: !o.locked });
+                      setContextMenu(null);
+                    }}
+                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left"
+                  >
+                    {nodesById.get(contextMenu.targetId)?.locked ? <Unlock size={13} /> : <Lock size={13} />}
+                    {nodesById.get(contextMenu.targetId)?.locked ? "Unlock" : "Lock"}
+                  </button>
+                  <button onClick={() => { patchSelected({ hidden: true }); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                    <EyeOff size={13} /> Hide Layer
+                  </button>
+                  <button onClick={() => { deleteIds(selectedIds); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-red-500 hover:bg-red-500/15 text-left">
+                    <Trash2 size={13} /> Delete <span className="ml-auto opacity-50 text-[10px]">Del</span>
+                  </button>
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              {canEdit && (
+                <>
+                  <button onClick={() => { pasteClipboard(); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                    <Clipboard size={13} /> Paste <span className="ml-auto opacity-50 text-[10px]">Ctrl+V</span>
+                  </button>
+                  <button onClick={() => { insertObjectAtCenter({ type: "sticky", w: 180, h: 160, text: "New note", color: "#FEF08A", align: "left" }); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                    <Plus size={13} /> Add Sticky Note
+                  </button>
+                </>
+              )}
+              <button onClick={() => { setSelectedIds(allVisibleBoxes.map((o) => o.id)); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                Select All <span className="ml-auto opacity-50 text-[10px]">Ctrl+A</span>
+              </button>
+              <button onClick={() => { zoomToFit(); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                <Maximize2 size={13} /> Zoom to Fit
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Version History Modal */}
+      {historyOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4" onMouseDown={() => setHistoryOpen(false)}>
+          <div onMouseDown={(e) => e.stopPropagation()} className={`w-full max-w-md rounded-2xl shadow-2xl border p-5 flex flex-col gap-3 ${panelClass}`}>
             <div className="flex items-center justify-between border-b border-slate-500/20 pb-2">
               <div className="flex items-center gap-2 font-bold text-base">
-                <History size={16} className="text-indigo-500" />
-                Version History
+                <History size={16} className="text-indigo-500" /> Version History
               </div>
-              <button onClick={() => setHistoryOpen(false)} className="opacity-50 hover:opacity-100">
-                <X size={18} />
-              </button>
+              <button onClick={() => setHistoryOpen(false)} className="opacity-50 hover:opacity-100"><X size={18} /></button>
             </div>
             {canEdit && (
               <div className="flex flex-col gap-2">
@@ -1544,71 +1925,36 @@ export default function App() {
                     onChange={(e) => setVersionName(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && createCheckpoint()}
                     placeholder="Name this version (e.g. Before Demo)"
-                    className={`flex-1 px-2.5 py-1.5 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-indigo-500 ${
-                      darkMode ? "bg-slate-800 border-slate-600" : "bg-white border-slate-300"
-                    }`}
+                    className={`flex-1 px-2.5 py-1.5 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-indigo-500 ${darkMode ? "bg-slate-800 border-slate-600" : "bg-white border-slate-300"}`}
                   />
-                  <button
-                    type="button"
-                    onClick={() => createCheckpoint()}
-                    className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition"
-                  >
+                  <button type="button" onClick={() => createCheckpoint()} className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">
                     + Pin
                   </button>
                 </div>
                 <div className="flex items-center justify-between text-[11px] opacity-65">
                   <span>Auto-saves every 20 edits, 2 min, or before AI/Clear</span>
-                  <button
-                    type="button"
-                    onClick={clearAllHistory}
-                    disabled={versions.length === 0}
-                    className="text-red-500 hover:underline font-semibold disabled:opacity-35"
-                  >
+                  <button type="button" onClick={clearAllHistory} disabled={versions.length === 0} className="text-red-500 hover:underline font-semibold disabled:opacity-35">
                     Clear All
                   </button>
                 </div>
               </div>
             )}
             {versions.length === 0 ? (
-              <p className="text-xs opacity-60 py-6 text-center">
-                No snapshots yet. Changes auto-save automatically, or pin a named version above.
-              </p>
+              <p className="text-xs opacity-60 py-6 text-center">No snapshots yet. Changes auto-save automatically.</p>
             ) : (
               <div className="max-h-72 overflow-y-auto flex flex-col gap-2">
                 {versions.map((v) => (
-                  <div
-                    key={v.id}
-                    className={`flex items-center justify-between p-3 rounded-xl border ${
-                      darkMode ? "bg-slate-800/80 border-slate-700" : "bg-slate-50 border-slate-200"
-                    }`}
-                  >
+                  <div key={v.id} className={`flex items-center justify-between p-3 rounded-xl border ${darkMode ? "bg-slate-800/80 border-slate-700" : "bg-slate-50 border-slate-200"}`}>
                     <div className="min-w-0">
                       <div className="text-xs font-semibold truncate">{v.label}</div>
-                      <div className="text-[10px] opacity-60">
-                        {new Date(v.createdAt).toLocaleString()} · {v.objectCount} objs
-                      </div>
+                      <div className="text-[10px] opacity-60">{new Date(v.createdAt).toLocaleString()} · {v.objectCount} objs</div>
                     </div>
                     {canEdit && (
                       <div className="flex items-center gap-1.5 ml-3">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            restoreVersion(v.id);
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium"
-                        >
+                        <button type="button" onClick={(e) => { e.stopPropagation(); restoreVersion(v.id); }} className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium">
                           Restore
                         </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            deleteVersion(v.id);
-                          }}
-                          className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/15 transition"
-                          title="Delete this snapshot"
-                        >
+                        <button type="button" onClick={(e) => { e.stopPropagation(); deleteVersion(v.id); }} className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/15" title="Delete snapshot">
                           <Trash2 size={14} />
                         </button>
                       </div>
@@ -1621,16 +1967,10 @@ export default function App() {
         </div>
       )}
 
-      {/* Command Palette Modal (Ctrl+K) */}
+      {/* Command Palette (Ctrl+K) */}
       {cmdOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-start justify-center pt-28"
-          onMouseDown={() => setCmdOpen(false)}
-        >
-          <div
-            onMouseDown={(e) => e.stopPropagation()}
-            className={`w-full max-w-md rounded-2xl shadow-2xl border overflow-hidden ${panelClass}`}
-          >
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-start justify-center pt-28" onMouseDown={() => setCmdOpen(false)}>
+          <div onMouseDown={(e) => e.stopPropagation()} className={`w-full max-w-md rounded-2xl shadow-2xl border overflow-hidden ${panelClass}`}>
             <div className="flex items-center gap-2 px-4 py-3 border-b border-slate-500/20">
               <Command size={16} className="opacity-60" />
               <input
@@ -1640,18 +1980,13 @@ export default function App() {
                 placeholder="Type a command or AI action..."
                 className="w-full bg-transparent outline-none text-sm"
               />
-              <button onClick={() => setCmdOpen(false)} className="opacity-50 hover:opacity-100">
-                <X size={16} />
-              </button>
+              <button onClick={() => setCmdOpen(false)} className="opacity-50 hover:opacity-100"><X size={16} /></button>
             </div>
             <div className="max-h-72 overflow-y-auto p-1.5">
               {commands.map((c) => (
                 <button
                   key={c.id}
-                  onClick={() => {
-                    c.action();
-                    setCmdOpen(false);
-                  }}
+                  onClick={() => { c.action(); setCmdOpen(false); }}
                   className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-indigo-600 hover:text-white transition"
                 >
                   {c.label}
@@ -1662,29 +1997,18 @@ export default function App() {
         </div>
       )}
 
-      {/* Upgraded AI Facilitator Studio Drawer */}
-      {aiOpen && canEdit && (
-        <div
-          className={`fixed top-16 right-4 bottom-16 z-30 w-80 backdrop-blur-md rounded-2xl shadow-2xl border p-4 flex flex-col gap-3 ${panelClass}`}
-        >
+      {/* AI Facilitator Studio Drawer */}
+      {aiOpen && canEdit && !presentMode && (
+        <div onMouseDown={(e) => e.stopPropagation()} className={`fixed top-[104px] right-4 bottom-16 z-30 w-80 backdrop-blur-md rounded-2xl shadow-2xl border p-4 flex flex-col gap-3 ${panelClass}`}>
           <div className="flex items-center justify-between border-b border-slate-500/20 pb-2">
             <div className="flex items-center gap-2 font-bold text-sm">
-              <Sparkles size={16} className="text-indigo-500" />
-              AI Facilitator Studio
+              <Sparkles size={16} className="text-indigo-500" /> AI Facilitator Studio
             </div>
-            <button onClick={() => setAiOpen(false)} className="opacity-50 hover:opacity-100">
-              <X size={16} />
-            </button>
+            <button onClick={() => setAiOpen(false)} className="opacity-50 hover:opacity-100"><X size={16} /></button>
           </div>
-
-          <button
-            onClick={autoLayoutBoard}
-            className="flex items-center justify-center gap-2 w-full px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow transition"
-          >
-            <Wand2 size={14} />
-            Auto-Layout & Clean Up Board
+          <button onClick={autoLayoutBoard} className="flex items-center justify-center gap-2 w-full px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow">
+            <Wand2 size={14} /> Auto-Layout & Clean Up Board
           </button>
-
           <div className="flex flex-col gap-1.5">
             <label className="text-[11px] font-semibold opacity-70">Describe a diagram or workflow</label>
             <div className="flex gap-1.5">
@@ -1694,20 +2018,13 @@ export default function App() {
                 onChange={(e) => setAiPrompt(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && runAiTask("diagram")}
                 placeholder="Client -> Gateway -> DB"
-                className={`flex-1 px-2.5 py-2 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-indigo-500 ${
-                  darkMode ? "bg-slate-800 border-slate-600" : "bg-white border-slate-300"
-                }`}
+                className={`flex-1 px-2.5 py-2 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-indigo-500 ${darkMode ? "bg-slate-800 border-slate-600" : "bg-white border-slate-300"}`}
               />
-              <button
-                onClick={() => runAiTask("diagram")}
-                className="p-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white transition"
-                title="Generate diagram"
-              >
+              <button onClick={() => runAiTask("diagram")} className="p-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white">
                 <Send size={14} />
               </button>
             </div>
           </div>
-
           <div className="flex flex-wrap gap-1.5">
             {[
               { label: "SaaS Backend", prompt: "Browser -> CDN -> API Gateway -> Redis -> Postgres" },
@@ -1716,40 +2033,21 @@ export default function App() {
             ].map((chip) => (
               <button
                 key={chip.label}
-                onClick={() => {
-                  setAiPrompt(chip.prompt);
-                  runAiTask("diagram", chip.prompt);
-                }}
-                className={`px-2 py-1 rounded-full text-[10px] font-medium border transition hover:border-indigo-500 ${
-                  darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-100 border-slate-200"
-                }`}
+                onClick={() => { setAiPrompt(chip.prompt); runAiTask("diagram", chip.prompt); }}
+                className={`px-2 py-1 rounded-full text-[10px] font-medium border hover:border-indigo-500 ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-100 border-slate-200"}`}
               >
                 {chip.label}
               </button>
             ))}
           </div>
-
           <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-500/20">
-            <button
-              onClick={() => runAiTask("cluster")}
-              className={`flex items-center justify-center gap-1.5 px-2 py-2 rounded-xl text-xs font-medium transition ${
-                darkMode ? "bg-slate-800 hover:bg-slate-700" : "bg-slate-100 hover:bg-slate-200"
-              }`}
-            >
-              <Layers size={14} className="text-indigo-500" />
-              Cluster Notes
+            <button onClick={() => runAiTask("cluster")} className={`flex items-center justify-center gap-1.5 px-2 py-2 rounded-xl text-xs font-medium ${darkMode ? "bg-slate-800 hover:bg-slate-700" : "bg-slate-100 hover:bg-slate-200"}`}>
+              <Layers size={14} className="text-indigo-500" /> Cluster Notes
             </button>
-            <button
-              onClick={() => runAiTask("summary")}
-              className={`flex items-center justify-center gap-1.5 px-2 py-2 rounded-xl text-xs font-medium transition ${
-                darkMode ? "bg-slate-800 hover:bg-slate-700" : "bg-slate-100 hover:bg-slate-200"
-              }`}
-            >
-              <FileText size={14} className="text-indigo-500" />
-              Summarize
+            <button onClick={() => runAiTask("summary")} className={`flex items-center justify-center gap-1.5 px-2 py-2 rounded-xl text-xs font-medium ${darkMode ? "bg-slate-800 hover:bg-slate-700" : "bg-slate-100 hover:bg-slate-200"}`}>
+              <FileText size={14} className="text-indigo-500" /> Summarize
             </button>
           </div>
-
           {aiJob && (
             <div className="bg-slate-500/10 border border-slate-500/20 rounded-xl p-2.5 flex flex-col gap-1.5">
               <div className="flex justify-between text-[11px] font-semibold">
@@ -1757,16 +2055,10 @@ export default function App() {
                 <span>{aiJob.progress}%</span>
               </div>
               <div className="w-full h-1.5 bg-slate-500/20 rounded-full overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-300 ${
-                    aiJob.status === "error" ? "bg-red-500" : "bg-indigo-500"
-                  }`}
-                  style={{ width: `${aiJob.progress}%` }}
-                />
+                <div className={`h-full transition-all duration-300 ${aiJob.status === "error" ? "bg-red-500" : "bg-indigo-500"}`} style={{ width: `${aiJob.progress}%` }} />
               </div>
             </div>
           )}
-
           <div className="flex-1 overflow-y-auto border-t border-slate-500/20 pt-2 flex flex-col gap-1.5">
             <div className="text-[10px] font-bold uppercase tracking-wider opacity-50">Execution Log</div>
             {aiLogs.map((log) => (
@@ -1788,364 +2080,219 @@ export default function App() {
         </div>
       )}
 
-      {/* Left Toolbar */}
-      <div
-        className={`fixed left-4 top-1/2 -translate-y-1/2 z-20 flex flex-col gap-1 backdrop-blur-md p-1.5 rounded-2xl shadow-xl border ${panelClass}`}
-      >
-        {tools.map((t) => (
-          <button
-            key={t.id}
-            title={t.enabled ? t.label : `${t.label} (disabled for ${role})`}
-            disabled={!t.enabled}
-            onClick={() => {
-              setTool(t.id);
-              setArrowStartId(null);
-            }}
-            className={`p-2.5 rounded-xl transition disabled:opacity-25 disabled:cursor-not-allowed ${
-              tool === t.id ? "bg-indigo-600 text-white shadow" : "hover:bg-indigo-500/15"
-            }`}
-          >
-            {t.icon}
-          </button>
-        ))}
-        <div className="h-px bg-slate-500/20 my-1" />
-        <button
-          title="Undo (Ctrl+Z)"
-          disabled={!canEdit}
-          onClick={() => undoRef.current?.undo()}
-          className="p-2.5 rounded-xl hover:bg-indigo-500/15 disabled:opacity-25"
-        >
-          <Undo2 size={18} />
-        </button>
-        <button
-          title="Redo (Ctrl+Shift+Z)"
-          disabled={!canEdit}
-          onClick={() => undoRef.current?.redo()}
-          className="p-2.5 rounded-xl hover:bg-indigo-500/15 disabled:opacity-25"
-        >
-          <Redo2 size={18} />
-        </button>
-      </div>
-
-      {/* Bottom-Left Interactive Minimap */}
-      <div
-        onMouseDown={(e) => {
-          e.stopPropagation();
-          const rect = e.currentTarget.getBoundingClientRect();
-          const worldX = (e.clientX - rect.left) / minimap.scale + minimap.minX;
-          const worldY = (e.clientY - rect.top) / minimap.scale + minimap.minY;
-          setPan({
-            x: Math.round(window.innerWidth / 2 - worldX * zoom),
-            y: Math.round(window.innerHeight / 2 - worldY * zoom),
-          });
-        }}
-        className={`fixed bottom-4 left-4 z-20 rounded-xl border shadow-lg backdrop-blur-md overflow-hidden cursor-pointer ${panelClass}`}
-        style={{ width: minimap.W, height: minimap.H }}
-        title="Click minimap to jump"
-      >
-        {sortedNodes.map((o) => (
-          <div
-            key={o.id}
-            style={{
-              left: (o.x - minimap.minX) * minimap.scale,
-              top: (o.y - minimap.minY) * minimap.scale,
-              width: Math.max(3, o.w * minimap.scale),
-              height: Math.max(2, o.h * minimap.scale),
-              backgroundColor: o.color || COLORS[o.type],
-            }}
-            className="absolute rounded-[2px] opacity-90"
-          />
-        ))}
+      {/* Interactive Minimap */}
+      {!presentMode && (
         <div
-          style={{
-            left: (-pan.x / zoom - minimap.minX) * minimap.scale,
-            top: (-pan.y / zoom - minimap.minY) * minimap.scale,
-            width: (window.innerWidth / zoom) * minimap.scale,
-            height: (window.innerHeight / zoom) * minimap.scale,
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            const rect = e.currentTarget.getBoundingClientRect();
+            const worldX = (e.clientX - rect.left) / minimap.scale + minimap.minX;
+            const worldY = (e.clientY - rect.top) / minimap.scale + minimap.minY;
+            setPan({ x: Math.round(window.innerWidth / 2 - worldX * zoom), y: Math.round(window.innerHeight / 2 - worldY * zoom) });
           }}
-          className="absolute border-2 border-indigo-500 bg-indigo-500/10 rounded-[2px] pointer-events-none"
-        />
-      </div>
-
-      {/* Bottom-Right Controls */}
-      <div
-        className={`fixed bottom-4 right-4 z-20 flex items-center gap-1.5 backdrop-blur-md px-2.5 py-1.5 rounded-2xl shadow-lg border text-xs font-medium ${panelClass}`}
-      >
-        <button onClick={() => setZoom((z) => Math.max(0.25, z - 0.1))} className="p-1 rounded-lg hover:bg-indigo-500/15">
-          <ZoomOut size={15} />
-        </button>
-        <span className="w-10 text-center">{Math.round(zoom * 100)}%</span>
-        <button onClick={() => setZoom((z) => Math.min(3, z + 0.1))} className="p-1 rounded-lg hover:bg-indigo-500/15">
-          <ZoomIn size={15} />
-        </button>
-        <button onClick={zoomToFit} className="p-1 rounded-lg hover:bg-indigo-500/15" title="Zoom to fit (0)">
-          <Maximize2 size={14} />
-        </button>
-        <div className="h-4 w-px bg-slate-500/20 mx-0.5" />
-        <button
-          onClick={() => setSnapToGrid((v) => !v)}
-          className={`flex items-center gap-1 px-2 py-1 rounded-lg transition ${
-            snapToGrid ? "bg-indigo-500/20 text-indigo-500" : "opacity-60 hover:opacity-100"
-          }`}
+          className={`fixed bottom-4 z-20 rounded-xl border shadow-lg backdrop-blur-md overflow-hidden cursor-pointer transition-all ${panelClass}`}
+          style={{ left: minimapLeft, width: minimap.W, height: minimap.H }}
+          title="Click minimap to jump"
         >
-          <Grid size={13} />
-          {snapToGrid ? "Snap" : "Free"}
-        </button>
-
-        <div className="relative">
-          <button
-            onClick={() => setExportOpen((v) => !v)}
-            className="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-indigo-500/15"
-          >
-            <Download size={13} />
-            Export
-          </button>
-          {exportOpen && (
+          {allVisibleBoxes.map((o) => (
             <div
-              onMouseDown={(e) => e.stopPropagation()}
-              className={`absolute right-0 bottom-10 w-40 rounded-xl shadow-2xl border p-1.5 flex flex-col gap-0.5 z-50 ${panelClass}`}
-            >
-              <button
-                onClick={exportBoardPng}
-                className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-indigo-600 hover:text-white transition"
-              >
-                Export as PNG
-              </button>
-              <button
-                onClick={exportBoardSvg}
-                className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-indigo-600 hover:text-white transition"
-              >
-                Export as SVG
-              </button>
-              <button
-                onClick={exportBoardPdf}
-                className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-indigo-600 hover:text-white transition"
-              >
-                Export as PDF
-              </button>
-              <div className="h-px bg-slate-500/20 my-0.5" />
-              <button
-                onClick={() => {
-                  exportBoardJson();
-                  setExportOpen(false);
-                }}
-                className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-indigo-600 hover:text-white transition"
-              >
-                Export as JSON
-              </button>
-            </div>
-          )}
+              key={o.id}
+              style={{
+                left: (o.x - minimap.minX) * minimap.scale,
+                top: (o.y - minimap.minY) * minimap.scale,
+                width: Math.max(3, o.w * minimap.scale),
+                height: Math.max(2, o.h * minimap.scale),
+                backgroundColor: o.color && o.color !== "transparent" ? o.color : COLORS[o.type],
+              }}
+              className="absolute rounded-[2px] opacity-90"
+            />
+          ))}
+          <div
+            style={{
+              left: (-pan.x / zoom - minimap.minX) * minimap.scale,
+              top: (-pan.y / zoom - minimap.minY) * minimap.scale,
+              width: (window.innerWidth / zoom) * minimap.scale,
+              height: (window.innerHeight / zoom) * minimap.scale,
+            }}
+            className="absolute border-2 border-indigo-500 bg-indigo-500/10 rounded-[2px] pointer-events-none"
+          />
         </div>
-      </div>
+      )}
+
+      {/* Bottom-Right Zoom & Export Bar */}
+      {!presentMode && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className={`fixed bottom-4 right-4 z-20 flex items-center gap-1.5 backdrop-blur-md px-2.5 py-1.5 rounded-2xl shadow-lg border text-xs font-medium ${panelClass}`}
+        >
+          <button onClick={() => setZoom((z) => Math.max(0.25, z - 0.1))} className="p-1 rounded-lg hover:bg-indigo-500/15"><ZoomOut size={14} /></button>
+          <span className="w-10 text-center text-[11px]">{Math.round(zoom * 100)}%</span>
+          <button onClick={() => setZoom((z) => Math.min(3, z + 0.1))} className="p-1 rounded-lg hover:bg-indigo-500/15"><ZoomIn size={14} /></button>
+          <button onClick={zoomToFit} className="p-1 rounded-lg hover:bg-indigo-500/15" title="Zoom to fit (0)"><Maximize2 size={13} /></button>
+          <div className="h-4 w-px bg-slate-500/20 mx-0.5" />
+          <div className="relative">
+            <button onClick={() => setExportOpen((v) => !v)} className="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-indigo-500/15 text-[11px]">
+              <Download size={13} /> Export
+            </button>
+            {exportOpen && (
+              <div className={`absolute right-0 bottom-10 w-40 rounded-xl shadow-2xl border p-1.5 flex flex-col gap-0.5 z-50 ${panelClass}`}>
+                <button onClick={exportBoardPng} className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-indigo-600 hover:text-white">Export as PNG</button>
+                <button onClick={exportBoardSvg} className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-indigo-600 hover:text-white">Export as SVG</button>
+                <button onClick={exportBoardPdf} className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-indigo-600 hover:text-white">Export as PDF</button>
+                <div className="h-px bg-slate-500/20 my-0.5" />
+                <button onClick={() => { exportBoardJson(); setExportOpen(false); }} className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-indigo-600 hover:text-white">Export as JSON</button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Infinite Canvas World Layer */}
-      <div
-        className="absolute top-0 left-0 origin-top-left"
-        style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
-      >
-        {/* Dynamic SVG Curved Connectors with Arrowheads */}
+      <div className="absolute top-0 left-0 origin-top-left pointer-events-none" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
+        {/* Layer 1: Frames (enabled pointer events per node) */}
+        <div className="pointer-events-auto">{visibleFrames.map(renderNode)}</div>
+
+        {/* Layer 2: Dynamic Curved SVG Connectors + Live Preview + Alignment Guides */}
         <svg className="absolute top-0 left-0 overflow-visible pointer-events-none" width={1} height={1}>
           <defs>
             <marker id="mirro-arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
               <path d="M0,0 L0,6 L9,3 z" fill={darkMode ? "#94a3b8" : "#475569"} />
             </marker>
+            <marker id="mirro-arrow-sel" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+              <path d="M0,0 L0,6 L9,3 z" fill="#6366F1" />
+            </marker>
           </defs>
-          {connectors.map((c) => {
+          {visibleConnectors.map((c) => {
+            const isSel = selectedIds.includes(c.id);
+            const col = isSel ? "#6366F1" : c.strokeColor || (darkMode ? "#94a3b8" : "#475569");
+            const sw = isSel ? Math.max(3, c.strokeWidth || 2.5) : c.strokeWidth || 2.5;
+            const dash = c.strokeStyle === "dashed" ? "7 5" : undefined;
+
+            let d = "";
             if (c.fromId && c.toId) {
               const a = nodesById.get(c.fromId);
               const b = nodesById.get(c.toId);
-              if (!a || !b) return null;
+              if (!a || !b || a.hidden || b.hidden) return null;
               const start = getEdgeAnchor(a, b.x + b.w / 2, b.y + b.h / 2);
               const end = getEdgeAnchor(b, a.x + a.w / 2, a.y + a.h / 2);
               const mx = (start.x + end.x) / 2;
-              const d = `M ${start.x} ${start.y} C ${mx} ${start.y}, ${mx} ${end.y}, ${end.x} ${end.y}`;
-              return (
+              d = `M ${start.x} ${start.y} C ${mx} ${start.y}, ${mx} ${end.y}, ${end.x} ${end.y}`;
+            } else {
+              const y = c.y + (c.h || 4) / 2;
+              d = `M ${c.x} ${y} L ${c.x + Math.max(12, c.w)} ${y}`;
+            }
+
+            return (
+              <g key={c.id}>
                 <path
-                  key={c.id}
                   d={d}
                   fill="none"
-                  stroke={darkMode ? "#94a3b8" : "#475569"}
-                  strokeWidth={2.5}
-                  markerEnd="url(#mirro-arrow)"
+                  stroke="transparent"
+                  strokeWidth={16}
+                  className="pointer-events-auto cursor-pointer"
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    setSelectedIds([c.id]);
+                    setEditingId(null);
+                  }}
+                  onContextMenu={(e) => openContextMenu(e, c.id)}
                 />
-              );
-            }
-            return (
-              <line
-                key={c.id}
-                x1={c.x}
-                y1={c.y + (c.h || 4) / 2}
-                x2={c.x + Math.max(12, c.w)}
-                y2={c.y + (c.h || 4) / 2}
-                stroke={darkMode ? "#94a3b8" : c.color || "#475569"}
-                strokeWidth={2.5}
-                markerEnd="url(#mirro-arrow)"
-              />
+                <path
+                  d={d}
+                  fill="none"
+                  stroke={col}
+                  strokeWidth={sw}
+                  strokeDasharray={dash}
+                  markerEnd={isSel ? "url(#mirro-arrow-sel)" : "url(#mirro-arrow)"}
+                />
+              </g>
             );
           })}
+
+          {arrowPreview && (
+            <path
+              d={`M ${arrowPreview.x1} ${arrowPreview.y1} C ${(arrowPreview.x1 + arrowPreview.x2) / 2} ${arrowPreview.y1}, ${(arrowPreview.x1 + arrowPreview.x2) / 2} ${arrowPreview.y2}, ${arrowPreview.x2} ${arrowPreview.y2}`}
+              fill="none"
+              stroke="#6366F1"
+              strokeWidth={2.5}
+              strokeDasharray="6 4"
+              markerEnd="url(#mirro-arrow-sel)"
+            />
+          )}
+
+          {/* Magnetic Alignment Guide Lines */}
+          {guides.map((g, i) =>
+            g.axis === "x" ? (
+              <line key={i} x1={g.pos} y1={g.from} x2={g.pos} y2={g.to} stroke="#EC4899" strokeWidth={1.25 / zoom} strokeDasharray={`${4 / zoom} ${3 / zoom}`} />
+            ) : (
+              <line key={i} x1={g.from} y1={g.pos} x2={g.to} y2={g.pos} stroke="#EC4899" strokeWidth={1.25 / zoom} strokeDasharray={`${4 / zoom} ${3 / zoom}`} />
+            )
+          )}
         </svg>
 
-        {/* Nodes & Frames */}
-        {sortedNodes.map((obj) => {
-          const isSelected = selectedId === obj.id;
-          const isArrowStart = arrowStartId === obj.id;
-          const textSizeCls =
-            obj.fontSize === "lg" ? "text-lg" : obj.fontSize === "sm" ? "text-xs" : "text-sm";
-          return (
-            <div
-              key={obj.id}
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                if (tool === "arrow" && canEdit) {
-                  if (!arrowStartId) {
-                    setArrowStartId(obj.id);
-                  } else if (arrowStartId !== obj.id && docRef.current) {
-                    const id = crypto.randomUUID();
-                    docRef.current.transact(() => {
-                      docRef.current?.getMap<BoardObject>("objects").set(id, {
-                        id,
-                        type: "connector",
-                        x: 0,
-                        y: 0,
-                        w: 10,
-                        h: 10,
-                        text: "",
-                        fromId: arrowStartId,
-                        toId: obj.id,
-                        zIndex: 1,
-                      });
-                    });
-                    setArrowStartId(null);
-                    setTool("select");
-                  }
-                  return;
-                }
-                if (!canEdit) return;
-                setSelectedId(obj.id);
-                if (obj.locked) return;
-                dragRef.current = {
-                  mode: "move",
-                  startX: e.clientX,
-                  startY: e.clientY,
-                  origX: obj.x,
-                  origY: obj.y,
-                  objId: obj.id,
-                };
-              }}
-              style={{
-                left: obj.x,
-                top: obj.y,
-                width: obj.w,
-                height: obj.h,
-                backgroundColor: obj.color || COLORS[obj.type],
-                borderRadius: obj.type === "ellipse" ? "9999px" : "12px",
-              }}
-              className={`absolute p-3 flex shadow-md transition-shadow ${
-                tool === "arrow" ? "cursor-crosshair" : canEdit && !obj.locked ? "cursor-move" : "cursor-default"
-              } ${
-                obj.type === "frame"
-                  ? "items-start justify-start border-2 border-dashed border-slate-400"
-                  : "items-center justify-center border border-slate-300/80"
-              } ${isSelected || isArrowStart ? "ring-2 ring-indigo-500 shadow-xl" : ""}`}
-            >
-              {obj.locked && <Lock size={12} className="absolute top-1.5 right-1.5 text-slate-600 opacity-70" />}
-              <textarea
-                value={obj.text}
-                readOnly={!canEdit || obj.locked}
-                onChange={(e) => patchObject(obj.id, { text: e.target.value })}
-                onMouseDown={(e) => e.stopPropagation()}
-                className={`w-full h-full bg-transparent resize-none outline-none text-slate-800 ${
-                  obj.type === "frame"
-                    ? "text-xs font-bold uppercase tracking-wider text-slate-600"
-                    : `${textSizeCls} ${obj.bold ? "font-bold" : "font-medium"} ${
-                        obj.align === "left" ? "text-left" : "text-center"
-                      }`
-                }`}
-              />
+        {/* Layer 3: Shapes, Stickies, Text */}
+        <div className="pointer-events-auto">{visibleNodes.map(renderNode)}</div>
 
-              {/* 8-Way Resize Handles */}
-              {isSelected && canEdit && !obj.locked &&
-                resizeHandles.map((rh) => (
-                  <div
-                    key={rh.h}
-                    onMouseDown={(e) => {
-                      e.stopPropagation();
-                      dragRef.current = {
-                        mode: "resize",
-                        handle: rh.h,
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        origX: obj.x,
-                        origY: obj.y,
-                        origW: obj.w,
-                        origH: obj.h,
-                        objId: obj.id,
-                      };
-                    }}
-                    className={`absolute w-2.5 h-2.5 bg-white border-2 border-indigo-600 rounded-[2px] shadow ${rh.cls}`}
-                  />
-                ))}
-            </div>
-          );
-        })}
+        {/* Marquee Multi-Select Box */}
+        {marquee && (
+          <div
+            style={{ left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }}
+            className="absolute border-2 border-indigo-500 bg-indigo-500/12 rounded-[2px] pointer-events-none z-40"
+          />
+        )}
 
         {/* Anchored Comment Pins */}
-        {comments.map((pin) => (
-          <div
-            key={pin.id}
-            style={{ left: pin.x, top: pin.y }}
-            className="absolute z-30"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <button
-              onClick={() => setOpenCommentId(openCommentId === pin.id ? null : pin.id)}
-              className="w-7 h-7 rounded-full rounded-bl-none flex items-center justify-center text-white shadow-md ring-2 ring-white hover:scale-110 transition"
-              style={{ backgroundColor: pin.color }}
-              title={`Comment by ${pin.author}`}
-            >
-              <MessageSquare size={13} />
-            </button>
-            {openCommentId === pin.id && (
-              <div className={`mt-1 w-60 rounded-xl shadow-xl border p-2.5 flex flex-col gap-2 ${panelClass}`}>
-                <div className="flex items-center justify-between text-[11px] font-semibold opacity-70">
-                  <span>{pin.author}</span>
-                  {canComment && (
-                    <button
-                      onClick={() => resolveComment(pin.id)}
-                      className="flex items-center gap-1 text-emerald-500 hover:underline"
-                    >
-                      <Check size={12} /> Resolve
-                    </button>
-                  )}
+        <div className="pointer-events-auto">
+          {comments.map((pin) => (
+            <div key={pin.id} style={{ left: pin.x, top: pin.y }} className="absolute z-30" onMouseDown={(e) => e.stopPropagation()}>
+              <button
+                onClick={() => setOpenCommentId(openCommentId === pin.id ? null : pin.id)}
+                className="w-7 h-7 rounded-full rounded-bl-none flex items-center justify-center text-white shadow-md ring-2 ring-white hover:scale-110 transition"
+                style={{ backgroundColor: pin.color }}
+                title={`Comment by ${pin.author}`}
+              >
+                <MessageSquare size={13} />
+              </button>
+              {openCommentId === pin.id && (
+                <div className={`mt-1 w-60 rounded-xl shadow-xl border p-2.5 flex flex-col gap-2 ${panelClass}`}>
+                  <div className="flex items-center justify-between text-[11px] font-semibold opacity-70">
+                    <span>{pin.author}</span>
+                    {canComment && (
+                      <button
+                        onClick={() => {
+                          docRef.current?.transact(() => docRef.current?.getMap<CommentPin>("comments").delete(pin.id));
+                          setOpenCommentId(null);
+                        }}
+                        className="flex items-center gap-1 text-emerald-500 hover:underline"
+                      >
+                        <Check size={12} /> Resolve
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    autoFocus={canComment}
+                    readOnly={!canComment}
+                    value={pin.text}
+                    onChange={(e) => {
+                      const yc = docRef.current?.getMap<CommentPin>("comments");
+                      const cur = yc?.get(pin.id);
+                      if (cur && yc) docRef.current?.transact(() => yc.set(pin.id, { ...cur, text: e.target.value }));
+                    }}
+                    placeholder={canComment ? "Write a comment (try @owner)..." : "Read-only"}
+                    rows={3}
+                    className={`w-full text-xs border rounded-lg p-1.5 outline-none focus:ring-2 focus:ring-indigo-500 resize-none ${darkMode ? "bg-slate-800 border-slate-600" : "bg-slate-50 border-slate-200"}`}
+                  />
                 </div>
-                <textarea
-                  autoFocus={canComment}
-                  readOnly={!canComment}
-                  value={pin.text}
-                  onChange={(e) => updateCommentText(pin.id, e.target.value)}
-                  placeholder={canComment ? "Write a comment (try @owner)..." : "Read-only"}
-                  rows={3}
-                  className={`w-full text-xs border rounded-lg p-1.5 outline-none focus:ring-2 focus:ring-indigo-500 resize-none ${
-                    darkMode ? "bg-slate-800 border-slate-600" : "bg-slate-50 border-slate-200"
-                  }`}
-                />
-              </div>
-            )}
-          </div>
-        ))}
+              )}
+            </div>
+          ))}
+        </div>
 
         {/* Live Remote Cursors */}
         {activePeers.map((c) => (
-          <div
-            key={c.userId}
-            style={{ left: c.x, top: c.y }}
-            className="absolute z-40 pointer-events-none transition-all duration-75"
-          >
+          <div key={c.userId} style={{ left: c.x, top: c.y }} className="absolute z-40 pointer-events-none transition-all duration-75">
             <MousePointer2 size={18} fill={c.color} color="#FFFFFF" className="-ml-0.5 -mt-0.5 drop-shadow" />
-            <span
-              className="ml-3 -mt-1 inline-block px-1.5 py-0.5 rounded-full text-[10px] font-semibold text-white whitespace-nowrap shadow"
-              style={{ backgroundColor: c.color }}
-            >
+            <span className="ml-3 -mt-1 inline-block px-1.5 py-0.5 rounded-full text-[10px] font-semibold text-white whitespace-nowrap shadow" style={{ backgroundColor: c.color }}>
               {c.name}
             </span>
           </div>
