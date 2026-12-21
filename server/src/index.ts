@@ -22,6 +22,14 @@ interface AuthPayload {
   name: string;
 }
 
+interface VersionSnapshot {
+  id: string;
+  label: string;
+  createdAt: number;
+  objectCount: number;
+  update: Uint8Array;
+}
+
 interface BoardRoom {
   doc: Y.Doc;
   clients: Set<WebSocket>;
@@ -29,6 +37,24 @@ interface BoardRoom {
 }
 
 const rooms = new Map<string, BoardRoom>();
+const boardVersions = new Map<string, VersionSnapshot[]>();
+const boardUpdateCounts = new Map<string, number>();
+
+function createSnapshot(boardId: string, doc: Y.Doc, label = "Auto-save"): VersionSnapshot {
+  const list = boardVersions.get(boardId) || [];
+  const objCount = doc.getMap("objects").size;
+  const snapshot: VersionSnapshot = {
+    id: uuidv4(),
+    label,
+    createdAt: Date.now(),
+    objectCount: objCount,
+    update: Y.encodeStateAsUpdate(doc),
+  };
+  list.unshift(snapshot);
+  boardVersions.set(boardId, list.slice(0, 30)); // keep latest 30 versions
+  boardUpdateCounts.set(boardId, 0);
+  return snapshot;
+}
 
 function getOrCreateRoom(boardId: string): BoardRoom {
   let room = rooms.get(boardId);
@@ -38,9 +64,19 @@ function getOrCreateRoom(boardId: string): BoardRoom {
     doc.getMap("comments");
     const clients = new Set<WebSocket>();
     doc.on("update", (update: Uint8Array, origin: unknown) => {
+      // Broadcast incremental CRDT updates to all other clients
       for (const ws of clients) {
         if (ws !== origin && ws.readyState === WebSocket.OPEN) {
           ws.send(Buffer.from(update));
+        }
+      }
+
+      // M4: Automatic snapshot compaction every 20 incremental updates
+      if (origin !== "restore-version") {
+        const count = (boardUpdateCounts.get(boardId) || 0) + 1;
+        boardUpdateCounts.set(boardId, count);
+        if (count >= 20) {
+          createSnapshot(boardId, doc, `Auto-save (${count} updates)`);
         }
       }
     });
@@ -108,6 +144,9 @@ if (ENABLE_EVAL_HOOKS) {
         name: role.toUpperCase(),
       });
     }
+
+    // Create initial empty snapshot
+    createSnapshot(board_id, room.doc, "Initial board created");
 
     res.status(201).json({
       board_id,
@@ -200,6 +239,92 @@ app.patch(
   }
 );
 
+// --- M4: PERSISTENCE, SNAPSHOT COMPACTION & VERSION HISTORY ---
+app.get(
+  "/api/boards/:board_id/versions",
+  requireAuth(["owner", "editor", "commenter", "viewer"]),
+  (req, res) => {
+    const boardId = String(req.params.board_id);
+    const list = (boardVersions.get(boardId) || []).map(({ update, ...meta }) => meta);
+    res.json({ versions: list });
+  }
+);
+
+app.post(
+  "/api/boards/:board_id/versions",
+  requireAuth(["owner", "editor"]),
+  (req, res) => {
+    const boardId = String(req.params.board_id);
+    const room = getOrCreateRoom(boardId);
+    const label = String(req.body?.label || `Checkpoint (${new Date().toLocaleTimeString()})`);
+    const snap = createSnapshot(boardId, room.doc, label);
+    const { update, ...meta } = snap;
+    res.status(201).json(meta);
+  }
+);
+
+app.post(
+  "/api/boards/:board_id/versions/:version_id/restore",
+  requireAuth(["owner", "editor"]),
+  (req, res) => {
+    const boardId = String(req.params.board_id);
+    const versionId = String(req.params.version_id);
+    const list = boardVersions.get(boardId) || [];
+    const target = list.find((v) => v.id === versionId);
+
+    if (!target) {
+      res.status(404).json({ error: "Version not found" });
+      return;
+    }
+
+    const room = getOrCreateRoom(boardId);
+
+    // Auto-save safety checkpoint before restoring an older version
+    createSnapshot(boardId, room.doc, "Before restore");
+
+    const restoredDoc = new Y.Doc();
+    Y.applyUpdate(restoredDoc, target.update);
+
+    room.doc.transact(() => {
+      const yObj = room.doc.getMap<Record<string, unknown>>("objects");
+      const yCom = room.doc.getMap<Record<string, unknown>>("comments");
+      yObj.clear();
+      yCom.clear();
+      restoredDoc.getMap<Record<string, unknown>>("objects").forEach((val, key) => yObj.set(key, val));
+      restoredDoc.getMap<Record<string, unknown>>("comments").forEach((val, key) => yCom.set(key, val));
+    }, "restore-version");
+
+    restoredDoc.destroy();
+    res.json({ restored: true, versionId });
+  }
+);
+
+// Delete a single version snapshot
+app.delete(
+  "/api/boards/:board_id/versions/:version_id",
+  requireAuth(["owner", "editor"]),
+  (req, res) => {
+    const boardId = String(req.params.board_id);
+    const versionId = String(req.params.version_id);
+    const list = boardVersions.get(boardId) || [];
+    const next = list.filter((v) => v.id !== versionId);
+    boardVersions.set(boardId, next);
+    res.json({ deleted: true, versionId, remaining: next.length });
+  }
+);
+
+// Clear all version history for a board
+app.delete(
+  "/api/boards/:board_id/versions",
+  requireAuth(["owner", "editor"]),
+  (req, res) => {
+    const boardId = String(req.params.board_id);
+    boardVersions.set(boardId, []);
+    boardUpdateCounts.set(boardId, 0);
+    res.json({ cleared: true });
+  }
+);
+
 // --- M6: ASYNC AI FACILITATOR (lands directly in CRDT so it is synced & undoable) ---
 interface AiJob {
   id: string;
@@ -255,6 +380,9 @@ app.post(
           } else if (task === "summary") {
             toUpsert = [summarizeBoard(currentObjects)];
           }
+
+          // Auto-save safety checkpoint before AI edits
+          createSnapshot(boardId, room.doc, `Before AI: ${task}`);
 
           // Commit as a SINGLE CRDT transaction so one Undo reverts the entire AI action
           room.doc.transact(() => {
