@@ -31,9 +31,14 @@ import {
   EyeOff,
   Clipboard,
   Plus,
+  Share2,
+  LayoutGrid,
 } from "lucide-react";
 import StudioRibbon, { type AlignMode } from "./components/StudioRibbon";
 import StudioSidebar from "./components/StudioSidebar";
+import AuthScreen, { type AuthUser } from "./components/AuthScreen";
+import Dashboard, { type BoardSummary } from "./components/Dashboard";
+import ShareModal from "./components/ShareModal";
 import { API_BASE, getWsUrl } from "./config";
 import {
   type AiJobStatus,
@@ -44,6 +49,7 @@ import {
   CURSOR_PALETTE,
   type CommentPin,
   type MentionNotification,
+  type Point2D,
   type RemoteCursor,
   type ResizeHandle,
   type Role,
@@ -54,9 +60,11 @@ import {
   buildBoardSvg,
   buildTemplateItems,
   computeAlignGuides,
+  distanceToSegment,
   getEdgeAnchor,
   getRoleFromToken,
   getSideAnchor,
+  pointsToSvgPath,
   resolveFontFamilyCss,
   resolveFontSize,
   resolveRadius,
@@ -92,12 +100,20 @@ interface DragState {
   arrowFromId?: string;
 }
 
+const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
+
 export default function App() {
   const [boardId, setBoardId] = useState("");
   const [boardTitle, setBoardTitle] = useState("System Architecture Studio");
   const [token, setToken] = useState("");
   const [role, setRole] = useState<Role>("owner");
   const [roleTokens, setRoleTokens] = useState<Partial<Record<Role, string>>>({});
+  const [userToken, setUserToken] = useState<string>(() => localStorage.getItem("mirro-user-token") || "");
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [demoBusy, setDemoBusy] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
   const [status, setStatus] = useState<"connecting" | "live" | "offline">("connecting");
 
   const [objects, setObjects] = useState<BoardObject[]>([]);
@@ -122,6 +138,17 @@ export default function App() {
   const [zoom, setZoom] = useState(1);
   const [snapToGrid, setSnapToGrid] = useState(true);
   const [darkMode, setDarkMode] = useState(false);
+
+  // Freehand stroke & connector label state
+  const [penColor, setPenColor] = useState("#0F172A");
+  const [draftStroke, setDraftStroke] = useState<{
+    points: Point2D[];
+    isHighlighter: boolean;
+    color: string;
+    width: number;
+  } | null>(null);
+  const [editingConnectorId, setEditingConnectorId] = useState<string | null>(null);
+  const [connectorLabelDraft, setConnectorLabelDraft] = useState("");
 
   // Interactive feedback overlays
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -184,8 +211,13 @@ export default function App() {
   const visibleNodes = useMemo(
     () =>
       objects
-        .filter((o) => o.type !== "connector" && o.type !== "frame" && !o.hidden)
+        .filter((o) => o.type !== "connector" && o.type !== "frame" && o.type !== "stroke" && !o.hidden)
         .sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0)),
+    [objects]
+  );
+
+  const visibleStrokes = useMemo(
+    () => objects.filter((o) => o.type === "stroke" && !o.hidden).sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0)),
     [objects]
   );
 
@@ -347,43 +379,176 @@ export default function App() {
   // Session bootstrap
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const shareParam = params.get("share");
     const existingBoard = params.get("board");
     const existingToken = params.get("token");
 
-    if (existingBoard && existingToken) {
-      setBoardId(existingBoard);
-      setToken(existingToken);
-      setRole(getRoleFromToken(existingToken));
-      try {
-        const cached = sessionStorage.getItem(`mirro-tokens-${existingBoard}`);
-        if (cached) setRoleTokens(JSON.parse(cached));
-      } catch {
-        // ignore
+    const init = async () => {
+      let currentUser: AuthUser | null = null;
+      const savedToken = localStorage.getItem("mirro-user-token") || "";
+      if (savedToken) {
+        try {
+          const meRes = await fetch(`${API_BASE}/api/auth/me`, {
+            headers: { Authorization: `Bearer ${savedToken}` },
+          });
+          if (meRes.ok) {
+            const meData = await meRes.json();
+            currentUser = meData.user;
+            setUser(currentUser);
+            setUserToken(savedToken);
+          } else {
+            localStorage.removeItem("mirro-user-token");
+            setUserToken("");
+          }
+        } catch {
+          // keep offline
+        }
       }
-      return;
-    }
 
-    fetch(`${API_BASE}/api/eval/session`, { method: "POST" })
-      .then((res) => res.json())
-      .then((data) => {
-        const tokensMap: Record<Role, string> = {
-          owner: data.owner_token,
-          editor: data.editor_token,
-          commenter: data.commenter_token,
-          viewer: data.viewer_token,
-        };
-        setBoardId(data.board_id);
-        setRoleTokens(tokensMap);
-        setToken(data.owner_token);
-        setRole("owner");
-        sessionStorage.setItem(`mirro-tokens-${data.board_id}`, JSON.stringify(tokensMap));
-        const url = new URL(window.location.href);
-        url.searchParams.set("board", data.board_id);
-        url.searchParams.set("token", data.owner_token);
-        window.history.replaceState({}, "", url.toString());
-      })
-      .catch(() => setStatus("offline"));
+      if (shareParam) {
+        try {
+          const res = await fetch(`${API_BASE}/api/shares/${encodeURIComponent(shareParam)}/redeem`, {
+            method: "POST",
+            headers: savedToken && currentUser ? { Authorization: `Bearer ${savedToken}` } : undefined,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok) {
+            const url = new URL(window.location.href);
+            url.searchParams.delete("share");
+            url.searchParams.set("board", data.boardId);
+            if (!data.joinedAsMember && data.token) {
+              url.searchParams.set("token", data.token);
+            }
+            window.history.replaceState({}, "", url.toString());
+            setBoardId(data.boardId);
+            setBoardTitle(data.title || "Shared Board");
+            setRole(data.role);
+            setToken(data.joinedAsMember ? savedToken : data.token);
+          } else {
+            setShareError(data.error || "This share link is invalid or revoked.");
+          }
+        } catch {
+          setShareError("Could not redeem share link.");
+        }
+        setAuthReady(true);
+        return;
+      }
+
+      if (existingBoard && existingToken) {
+        setBoardId(existingBoard);
+        setToken(existingToken);
+        setRole(getRoleFromToken(existingToken));
+        try {
+          const cached = sessionStorage.getItem(`mirro-tokens-${existingBoard}`);
+          if (cached) setRoleTokens(JSON.parse(cached));
+        } catch {
+          // ignore
+        }
+        setAuthReady(true);
+        return;
+      }
+
+      if (existingBoard && currentUser && savedToken) {
+        setBoardId(existingBoard);
+        setToken(savedToken);
+        try {
+          const res = await fetch(`${API_BASE}/api/boards`, {
+            headers: { Authorization: `Bearer ${savedToken}` },
+          });
+          if (res.ok) {
+            const data = await res.json();
+            const match = (data.boards || []).find((b: BoardSummary) => b.id === existingBoard);
+            if (match) {
+              setRole(match.role);
+              setBoardTitle(match.title);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      setAuthReady(true);
+    };
+
+    void init();
   }, []);
+
+  const handleAuthSuccess = (nextToken: string, nextUser: AuthUser) => {
+    localStorage.setItem("mirro-user-token", nextToken);
+    setUserToken(nextToken);
+    setUser(nextUser);
+    setShareError(null);
+  };
+
+  const handleSignOut = () => {
+    localStorage.removeItem("mirro-user-token");
+    setUserToken("");
+    setUser(null);
+    setBoardId("");
+    setToken("");
+    setRoleTokens({});
+    const url = new URL(window.location.href);
+    url.search = "";
+    window.history.replaceState({}, "", url.toString());
+  };
+
+  const handleTryDemo = async () => {
+    setDemoBusy(true);
+    setShareError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/eval/session`, { method: "POST" });
+      if (!res.ok) {
+        setShareError("Demo boards are disabled on this server.");
+        return;
+      }
+      const data = await res.json();
+      const tokensMap: Record<Role, string> = {
+        owner: data.owner_token,
+        editor: data.editor_token,
+        commenter: data.commenter_token,
+        viewer: data.viewer_token,
+      };
+      setBoardId(data.board_id);
+      setRoleTokens(tokensMap);
+      setToken(data.owner_token);
+      setRole("owner");
+      sessionStorage.setItem(`mirro-tokens-${data.board_id}`, JSON.stringify(tokensMap));
+      const url = new URL(window.location.href);
+      url.searchParams.set("board", data.board_id);
+      url.searchParams.set("token", data.owner_token);
+      window.history.replaceState({}, "", url.toString());
+    } catch {
+      setShareError("Network error starting demo board.");
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
+  const handleOpenBoard = (board: BoardSummary) => {
+    setBoardId(board.id);
+    setBoardTitle(board.title);
+    setRole(board.role);
+    setToken(userToken);
+    setRoleTokens({});
+    const url = new URL(window.location.href);
+    url.searchParams.delete("token");
+    url.searchParams.delete("share");
+    url.searchParams.set("board", board.id);
+    window.history.replaceState({}, "", url.toString());
+  };
+
+  const handleBackToBoards = () => {
+    setBoardId("");
+    setSelectedIds([]);
+    setEditingId(null);
+    setEditingConnectorId(null);
+    setOpenCommentId(null);
+    setDraftComment(null);
+    const url = new URL(window.location.href);
+    url.search = "";
+    window.history.replaceState({}, "", url.toString());
+  };
 
   const switchRole = (nextRole: Role) => {
     const nextToken = roleTokens[nextRole];
@@ -394,6 +559,7 @@ export default function App() {
     setArrowStartId(null);
     setSelectedIds([]);
     setEditingId(null);
+    setEditingConnectorId(null);
     setOpenCommentId(null);
     setDraftComment(null);
     setCommentError(null);
@@ -507,7 +673,7 @@ export default function App() {
     }
   };
 
-  // Comment mutations (CRDT for owner/editor, REST for commenter)
+  // Comment mutations
   const submitDraftComment = async () => {
     if (!draftComment || !canComment) return;
     const text = draftComment.text.trim();
@@ -709,6 +875,7 @@ export default function App() {
       strokeWidth: preset.strokeWidth,
       strokeStyle: preset.strokeStyle,
       borderRadius: preset.borderRadius,
+      imageUrl: preset.imageUrl,
     };
     docRef.current.transact(() => {
       docRef.current?.getMap<BoardObject>("objects").set(id, obj);
@@ -726,7 +893,7 @@ export default function App() {
     if (dup) return;
     const id = crypto.randomUUID();
     docRef.current.transact(() => {
-      yObjects.set(id, { id, type: "connector", x: 0, y: 0, w: 10, h: 10, text: "", fromId, toId, zIndex: 1 });
+      yObjects.set(id, { id, type: "connector", x: 0, y: 0, w: 10, h: 10, text: "", label: "", fromId, toId, zIndex: 1 });
     });
   };
 
@@ -754,7 +921,17 @@ export default function App() {
           const nid = crypto.randomUUID();
           idMap.set(o.id, nid);
           newSel.push(nid);
-          yObjects.set(nid, { ...o, id: nid, x: o.x + 28, y: o.y + 28, locked: false, hidden: false, zIndex: maxZ + i + 1 });
+          const shiftedPoints = o.points?.map((p) => ({ x: p.x + 28, y: p.y + 28 }));
+          yObjects.set(nid, {
+            ...o,
+            id: nid,
+            x: o.x + 28,
+            y: o.y + 28,
+            points: shiftedPoints,
+            locked: false,
+            hidden: false,
+            zIndex: maxZ + i + 1,
+          });
         });
       clipboardRef.current
         .filter((o) => o.type === "connector")
@@ -768,7 +945,9 @@ export default function App() {
         });
     });
     clipboardRef.current = clipboardRef.current.map((o) =>
-      o.type === "connector" ? o : { ...o, x: o.x + 28, y: o.y + 28 }
+      o.type === "connector"
+        ? o
+        : { ...o, x: o.x + 28, y: o.y + 28, points: o.points?.map((p) => ({ x: p.x + 28, y: p.y + 28 })) }
     );
     setSelectedIds(newSel);
   };
@@ -777,6 +956,99 @@ export default function App() {
     if (!canEdit || selectedIds.length === 0) return;
     copySelected();
     pasteClipboard();
+  };
+
+  const groupSelected = () => {
+    if (!canEdit || !docRef.current || selectedIds.length < 2) return;
+    const gid = crypto.randomUUID();
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    docRef.current.transact(() => {
+      selectedIds.forEach((id) => {
+        const cur = yObjects.get(id);
+        if (cur && cur.type !== "connector") {
+          yObjects.set(id, { ...cur, groupId: gid });
+        }
+      });
+    });
+    pushAiLog(`Grouped ${selectedIds.length} objects.`, "done");
+  };
+
+  const ungroupSelected = () => {
+    if (!canEdit || !docRef.current || selectedIds.length === 0) return;
+    const targetGroups = new Set(
+      selectedIds.map((id) => nodesById.get(id)?.groupId).filter((g): g is string => Boolean(g))
+    );
+    if (targetGroups.size === 0) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    docRef.current.transact(() => {
+      for (const [id, cur] of yObjects.entries()) {
+        if (cur.groupId && targetGroups.has(cur.groupId)) {
+          const next = { ...cur };
+          delete next.groupId;
+          yObjects.set(id, next);
+        }
+      }
+    });
+    pushAiLog("Ungrouped selection.", "info");
+  };
+
+  const pasteImageFromClipboard = async () => {
+    if (!canEdit || !navigator.clipboard?.read) return false;
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith("image/"));
+        if (!imgType) continue;
+        const blob = await item.getType(imgType);
+        if (blob.size > MAX_IMAGE_BYTES) {
+          alert("Pasted image exceeds 1.5 MB sync limit.");
+          return true;
+        }
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = reject;
+          reader.readAsDataURL(blob);
+        });
+        insertObjectAtCenter({
+          type: "image",
+          w: 320,
+          h: 200,
+          text: "Pasted image",
+          imageUrl: dataUrl,
+          color: "transparent",
+          strokeStyle: "none",
+        });
+        return true;
+      }
+    } catch {
+      // fall back to object clipboard
+    }
+    return false;
+  };
+
+  const eraseAtWorldPoint = (pt: Point2D, hitTargetId?: string) => {
+    if (!canEdit || !docRef.current) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const radius = 14 / zoom;
+    const toDelete: string[] = [];
+
+    for (const [id, obj] of yObjects.entries()) {
+      if (obj.locked || obj.hidden) continue;
+      if (obj.type === "stroke" && obj.points?.length) {
+        const hit =
+          obj.points.length === 1
+            ? Math.hypot(pt.x - obj.points[0].x, pt.y - obj.points[0].y) <= radius
+            : obj.points.some((p, i) => i > 0 && distanceToSegment(pt, obj.points![i - 1], p) <= radius);
+        if (hit) toDelete.push(id);
+      } else if (hitTargetId && id === hitTargetId && obj.type !== "frame") {
+        toDelete.push(id);
+      }
+    }
+
+    if (toDelete.length > 0) {
+      docRef.current.transact(() => toDelete.forEach((id) => yObjects.delete(id)));
+    }
   };
 
   const deleteIds = (ids: string[]) => {
@@ -831,7 +1103,7 @@ export default function App() {
 
   const alignSelected = (mode: AlignMode) => {
     if (!canEdit || !docRef.current) return;
-    const items = selectedObjs.filter((o) => o.type !== "connector" && !o.locked);
+    const items = selectedObjs.filter((o) => o.type !== "connector" && o.type !== "stroke" && !o.locked);
     if (items.length < 2) return;
     const yObjects = docRef.current.getMap<BoardObject>("objects");
     const minX = Math.min(...items.map((o) => o.x));
@@ -886,6 +1158,7 @@ export default function App() {
     });
     setSelectedIds([]);
     setEditingId(null);
+    setEditingConnectorId(null);
     setOpenCommentId(null);
     setDraftComment(null);
     setCommentError(null);
@@ -923,7 +1196,9 @@ export default function App() {
   const autoLayoutBoard = () => {
     if (!canEdit || !docRef.current) return;
     const yObjects = docRef.current.getMap<BoardObject>("objects");
-    const items = Array.from(yObjects.values()).filter((o) => o.type !== "connector" && o.type !== "frame" && !o.hidden);
+    const items = Array.from(yObjects.values()).filter(
+      (o) => o.type !== "connector" && o.type !== "frame" && o.type !== "stroke" && !o.hidden
+    );
     if (items.length === 0) return;
     const cols = Math.max(2, Math.min(4, Math.ceil(Math.sqrt(items.length))));
     docRef.current.transact(() => {
@@ -1099,7 +1374,26 @@ export default function App() {
 
     if (e.target !== e.currentTarget) return;
     setEditingId(null);
+    setEditingConnectorId(null);
     setArrowStartId(null);
+
+    if ((tool === "pen" || tool === "highlighter") && canEdit) {
+      const startPt = toWorld(e.clientX, e.clientY);
+      const isHighlighter = tool === "highlighter";
+      setDraftStroke({
+        points: [startPt],
+        isHighlighter,
+        color: isHighlighter ? "#FACC15" : penColor,
+        width: isHighlighter ? 18 : 3,
+      });
+      return;
+    }
+
+    if (tool === "eraser" && canEdit) {
+      dragRef.current = { mode: "marquee", startX: e.clientX, startY: e.clientY };
+      eraseAtWorldPoint(toWorld(e.clientX, e.clientY));
+      return;
+    }
 
     if (tool === "comment") {
       if (!canComment) return;
@@ -1133,6 +1427,11 @@ export default function App() {
     e.stopPropagation();
     setContextMenu(null);
 
+    if (tool === "eraser" && canEdit && !obj.locked) {
+      eraseAtWorldPoint(toWorld(e.clientX, e.clientY), obj.id);
+      return;
+    }
+
     if (tool === "arrow" && canEdit) {
       if (!arrowStartId) setArrowStartId(obj.id);
       else {
@@ -1160,8 +1459,19 @@ export default function App() {
     }
 
     if (!canEdit || obj.locked) return;
+
+    const groupIds = new Set(
+      nextSel.map((id) => nodesById.get(id)?.groupId).filter((g): g is string => Boolean(g))
+    );
+    const expandedIds = new Set(nextSel);
+    if (groupIds.size > 0) {
+      objects.forEach((o) => {
+        if (o.groupId && groupIds.has(o.groupId)) expandedIds.add(o.id);
+      });
+    }
+
     const snapMap: Record<string, { x: number; y: number; w: number; h: number }> = {};
-    nextSel.forEach((id) => {
+    expandedIds.forEach((id) => {
       const o = nodesById.get(id);
       if (o && o.type !== "connector" && !o.locked) {
         snapMap[id] = { x: o.x, y: o.y, w: o.w, h: o.h };
@@ -1187,8 +1497,22 @@ export default function App() {
       );
     }
 
+    if (draftStroke && canEdit) {
+      const pt = toWorld(e.clientX, e.clientY);
+      const last = draftStroke.points[draftStroke.points.length - 1];
+      if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 3 / zoom) {
+        setDraftStroke((prev) => (prev ? { ...prev, points: [...prev.points, pt] } : null));
+      }
+      return;
+    }
+
     const drag = dragRef.current;
     if (!drag) return;
+
+    if (tool === "eraser" && canEdit) {
+      eraseAtWorldPoint(toWorld(e.clientX, e.clientY));
+      return;
+    }
 
     if (drag.mode === "pan") {
       setPan({ x: (drag.origPanX ?? 0) + (e.clientX - drag.startX), y: (drag.origPanY ?? 0) + (e.clientY - drag.startY) });
@@ -1245,7 +1569,16 @@ export default function App() {
           const cur = yObjects.get(id);
           const orig = drag.moveSnapshot![id];
           if (cur && orig) {
-            yObjects.set(id, { ...cur, x: Math.round(orig.x + finalDx), y: Math.round(orig.y + finalDy) });
+            const nextPoints = cur.points?.map((p) => ({
+              x: Math.round(p.x + finalDx),
+              y: Math.round(p.y + finalDy),
+            }));
+            yObjects.set(id, {
+              ...cur,
+              x: Math.round(orig.x + finalDx),
+              y: Math.round(orig.y + finalDy),
+              points: nextPoints,
+            });
           }
         });
       });
@@ -1309,6 +1642,37 @@ export default function App() {
   };
 
   const handleMouseUp = (e: React.MouseEvent) => {
+    if (draftStroke && canEdit && docRef.current) {
+      const pts = draftStroke.points;
+      if (pts.length >= 1) {
+        const xs = pts.map((p) => p.x);
+        const ys = pts.map((p) => p.y);
+        const minX = Math.min(...xs);
+        const minY = Math.min(...ys);
+        const maxZ = objects.reduce((m, o) => Math.max(m, o.zIndex || 0), 1);
+        const id = crypto.randomUUID();
+        const strokeObj: BoardObject = {
+          id,
+          type: "stroke",
+          x: minX,
+          y: minY,
+          w: Math.max(4, Math.max(...xs) - minX),
+          h: Math.max(4, Math.max(...ys) - minY),
+          text: "Stroke",
+          color: "transparent",
+          strokeColor: draftStroke.color,
+          strokeWidth: draftStroke.width,
+          opacity: draftStroke.isHighlighter ? 0.35 : 1,
+          isHighlighter: draftStroke.isHighlighter,
+          points: pts,
+          zIndex: maxZ + 1,
+        };
+        docRef.current.transact(() => docRef.current?.getMap<BoardObject>("objects").set(id, strokeObj));
+      }
+      setDraftStroke(null);
+      return;
+    }
+
     const drag = dragRef.current;
     if (drag?.mode === "marquee" && marquee && marquee.w > 4 && marquee.h > 4) {
       const hit = allVisibleBoxes
@@ -1364,7 +1728,10 @@ export default function App() {
     deleteIds,
     copySelected,
     pasteClipboard,
+    pasteImageFromClipboard,
     duplicateSelected,
+    groupSelected,
+    ungroupSelected,
     zoomToFit,
   });
   stateRef.current = {
@@ -1377,7 +1744,10 @@ export default function App() {
     deleteIds,
     copySelected,
     pasteClipboard,
+    pasteImageFromClipboard,
     duplicateSelected,
+    groupSelected,
+    ungroupSelected,
     zoomToFit,
   };
 
@@ -1396,6 +1766,7 @@ export default function App() {
         if (e.key === "Escape") {
           (e.target as HTMLElement).blur();
           setEditingId(null);
+          setEditingConnectorId(null);
         }
         return;
       }
@@ -1412,9 +1783,12 @@ export default function App() {
         setHistoryOpen(false);
         setExportOpen(false);
         setNotifOpen(false);
+        setShareOpen(false);
         setContextMenu(null);
         setArrowStartId(null);
         setEditingId(null);
+        setEditingConnectorId(null);
+        setDraftStroke(null);
         setTool("select");
         setSelectedIds([]);
         setOpenCommentId(null);
@@ -1439,8 +1813,18 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") {
         if (s.canEdit) {
           e.preventDefault();
-          s.pasteClipboard();
+          void s.pasteImageFromClipboard().then((handled) => {
+            if (!handled) s.pasteClipboard();
+          });
         }
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "g") {
+        if (!s.canEdit) return;
+        e.preventDefault();
+        if (e.shiftKey) s.ungroupSelected();
+        else s.groupSelected();
         return;
       }
 
@@ -1474,7 +1858,12 @@ export default function App() {
           s.selectedIds.forEach((id) => {
             const cur = yObjects.get(id);
             if (cur && !cur.locked && cur.type !== "connector") {
-              yObjects.set(id, { ...cur, x: cur.x + dx, y: cur.y + dy });
+              yObjects.set(id, {
+                ...cur,
+                x: cur.x + dx,
+                y: cur.y + dy,
+                points: cur.points?.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+              });
             }
           });
         });
@@ -1491,6 +1880,8 @@ export default function App() {
       else if (k === "h") setTool("hand");
       else if (k === "a" && s.canEdit) setTool("arrow");
       else if (k === "c" && s.canComment) setTool("comment");
+      else if (k === "p" && s.canEdit) setTool("pen");
+      else if (k === "e" && s.canEdit) setTool("eraser");
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1507,8 +1898,11 @@ export default function App() {
 
   const commands = useMemo(() => {
     const list = [
+      { id: "share", label: "Share Board & Manage Members", action: () => setShareOpen(true) },
       { id: "present", label: "Enter Presentation Mode", action: () => { setPresentMode(true); setTimeout(zoomToFit, 50); } },
       { id: "history", label: "Open Version History (Auto-saved)", action: () => { setHistoryOpen(true); fetchVersions(); } },
+      { id: "group", label: "Group Selection (Ctrl+G)", action: groupSelected, disabled: !canEdit || selectedIds.length < 2 },
+      { id: "ungroup", label: "Ungroup Selection (Ctrl+Shift+G)", action: ungroupSelected, disabled: !canEdit || selectedIds.length === 0 },
       { id: "clear", label: "Clear / Reset Entire Board", action: clearBoard, disabled: !canEdit },
       { id: "layout", label: "Auto-Layout: Clean Up Nodes", action: autoLayoutBoard, disabled: !canEdit },
       { id: "tpl", label: "Browse Templates Panel", action: () => setSidebarTab("templates") },
@@ -1528,7 +1922,7 @@ export default function App() {
     if (!cmdQuery.trim()) return list;
     const q = cmdQuery.toLowerCase();
     return list.filter((c) => c.label.toLowerCase().includes(q));
-  }, [darkMode, snapToGrid, canEdit, cmdQuery, allVisibleBoxes]);
+  }, [darkMode, snapToGrid, canEdit, cmdQuery, allVisibleBoxes, selectedIds.length]);
 
   const minimap = useMemo(() => {
     const W = 152;
@@ -1593,7 +1987,7 @@ export default function App() {
         onMouseDown={(e) => handleNodeMouseDown(e, obj)}
         onDoubleClick={(e) => {
           e.stopPropagation();
-          if (!canEdit || obj.locked) return;
+          if (!canEdit || obj.locked || obj.type === "image") return;
           setSelectedIds([obj.id]);
           setEditingId(obj.id);
         }}
@@ -1605,13 +1999,13 @@ export default function App() {
           height: obj.h,
           opacity,
           transform: obj.rotation ? `rotate(${obj.rotation}deg)` : undefined,
-          backgroundColor: isDiamond ? "transparent" : fill,
+          backgroundColor: isDiamond || obj.type === "image" ? "transparent" : fill,
           borderRadius: isDiamond ? 0 : radius,
           borderStyle: isDiamond ? "none" : strokeS === "none" ? "none" : strokeS,
           borderWidth: isDiamond ? 0 : strokeW,
           borderColor: strokeCol,
         }}
-        className={`group absolute flex transition-shadow ${
+        className={`group absolute flex overflow-hidden transition-shadow ${
           tool === "hand" || spaceHeld
             ? "cursor-grab"
             : tool === "arrow"
@@ -1621,8 +2015,8 @@ export default function App() {
             : canEdit && !obj.locked
             ? "cursor-move"
             : "cursor-default"
-        } ${obj.type === "frame" ? "items-start justify-start p-3" : "items-center justify-center p-3"} ${
-          obj.type === "text" || isDiamond ? "" : obj.type === "sticky" ? "shadow-md" : "shadow-sm"
+        } ${obj.type === "frame" ? "items-start justify-start p-3" : obj.type === "image" ? "p-0" : "items-center justify-center p-3"} ${
+          obj.type === "text" || obj.type === "image" || isDiamond ? "" : obj.type === "sticky" ? "shadow-md" : "shadow-sm"
         } ${isSelected || isArrowStart ? "ring-2 ring-indigo-500 ring-offset-0" : ""}`}
       >
         {isDiamond && (
@@ -1642,9 +2036,16 @@ export default function App() {
           </svg>
         )}
 
-        {obj.locked && <Lock size={12} className="absolute top-1.5 right-1.5 text-slate-600 opacity-70 pointer-events-none" />}
+        {obj.locked && <Lock size={12} className="absolute top-1.5 right-1.5 text-slate-600 opacity-70 pointer-events-none z-20" />}
 
-        {isEditing ? (
+        {obj.type === "image" && obj.imageUrl ? (
+          <img
+            src={obj.imageUrl}
+            alt={obj.text || "Board image"}
+            draggable={false}
+            className="relative z-10 w-full h-full object-contain pointer-events-none select-none"
+          />
+        ) : isEditing ? (
           <textarea
             autoFocus
             value={obj.text}
@@ -1753,6 +2154,42 @@ export default function App() {
     );
   };
 
+  if (!authReady) {
+    return (
+      <div
+        className={`min-h-screen w-screen flex items-center justify-center text-xs opacity-60 ${
+          darkMode ? "bg-slate-950 text-slate-100" : "bg-[#F4F6FA] text-slate-800"
+        }`}
+      >
+        Loading Mirro...
+      </div>
+    );
+  }
+
+  if (!boardId) {
+    if (user && userToken) {
+      return (
+        <Dashboard
+          user={user}
+          userToken={userToken}
+          darkMode={darkMode}
+          onToggleDarkMode={() => setDarkMode((v) => !v)}
+          onOpenBoard={handleOpenBoard}
+          onSignOut={handleSignOut}
+        />
+      );
+    }
+    return (
+      <AuthScreen
+        darkMode={darkMode}
+        onAuthSuccess={handleAuthSuccess}
+        onTryDemo={handleTryDemo}
+        demoBusy={demoBusy}
+        shareError={shareError}
+      />
+    );
+  }
+
   return (
     <div
       className={`relative w-screen h-screen overflow-hidden select-none transition-colors duration-200 ${
@@ -1769,7 +2206,12 @@ export default function App() {
           : "radial-gradient(#cbd5e1 1px, transparent 1px)",
         backgroundSize: `${24 * zoom}px ${24 * zoom}px`,
         backgroundPosition: `${pan.x}px ${pan.y}px`,
-        cursor: tool === "hand" || spaceHeld ? "grab" : tool === "comment" || tool === "arrow" ? "crosshair" : "default",
+        cursor:
+          tool === "hand" || spaceHeld
+            ? "grab"
+            : tool === "comment" || tool === "arrow" || tool === "pen" || tool === "highlighter" || tool === "eraser"
+            ? "crosshair"
+            : "default",
       }}
     >
       {/* Presentation Mode Exit Pill */}
@@ -1856,6 +2298,28 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {user && (
+              <button
+                onClick={handleBackToBoards}
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium hover:border-indigo-400 transition ${
+                  darkMode ? "border-slate-700 hover:bg-slate-800" : "border-slate-200 hover:bg-slate-50"
+                }`}
+                title="Back to Boards Dashboard"
+              >
+                <LayoutGrid size={13} />
+                <span className="hidden sm:inline">Boards</span>
+              </button>
+            )}
+            <button
+              onClick={() => setShareOpen(true)}
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium hover:border-indigo-400 transition ${
+                darkMode ? "border-slate-700 hover:bg-slate-800" : "border-slate-200 hover:bg-slate-50"
+              }`}
+              title="Share & Members"
+            >
+              <Share2 size={13} />
+              <span className="hidden sm:inline">Share</span>
+            </button>
             {canEdit && (
               <button
                 onClick={clearBoard}
@@ -1969,6 +2433,9 @@ export default function App() {
         <StudioRibbon
           darkMode={darkMode}
           canEdit={canEdit}
+          activeTool={tool}
+          penColor={penColor}
+          onChangePenColor={setPenColor}
           selectedObjs={selectedObjs}
           snapToGrid={snapToGrid}
           onToggleGrid={() => setSnapToGrid((v) => !v)}
@@ -2016,12 +2483,54 @@ export default function App() {
         />
       )}
 
-      {/* Arrow Mode Helper Banner */}
+      {/* Tool Helper Banners */}
       {tool === "arrow" && !presentMode && (
         <div className="fixed top-28 left-1/2 -translate-x-1/2 z-40 bg-indigo-600 text-white px-4 py-1.5 rounded-full shadow-lg text-xs font-medium pointer-events-none">
           {arrowStartId
             ? "Click destination node to connect arrow (Esc to cancel)"
             : "Click starting node, OR just hover any node and drag its blue edge dot"}
+        </div>
+      )}
+      {(tool === "pen" || tool === "highlighter" || tool === "eraser") && !presentMode && (
+        <div className="fixed top-28 left-1/2 -translate-x-1/2 z-40 bg-slate-900/90 text-white px-4 py-1.5 rounded-full shadow-lg text-xs font-medium pointer-events-none">
+          {tool === "pen"
+            ? "Freehand Pen active — drag on canvas to sketch (Esc or V to exit)"
+            : tool === "highlighter"
+            ? "Highlighter active — drag over notes or diagrams (Esc or V to exit)"
+            : "Eraser active — drag across strokes or click objects to remove"}
+        </div>
+      )}
+
+      {/* Connector Label Editor */}
+      {editingConnectorId && canEdit && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className={`fixed bottom-16 left-1/2 -translate-x-1/2 z-50 flex items-center gap-1.5 px-3 py-2 rounded-xl border shadow-xl ${panelClass}`}
+        >
+          <input
+            autoFocus
+            value={connectorLabelDraft}
+            onChange={(e) => setConnectorLabelDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                patchObject(editingConnectorId, { label: connectorLabelDraft.trim() });
+                setEditingConnectorId(null);
+              } else if (e.key === "Escape") {
+                setEditingConnectorId(null);
+              }
+            }}
+            placeholder="Connector label (e.g. REST, JWT)"
+            className="text-xs bg-transparent outline-none w-48"
+          />
+          <button
+            onClick={() => {
+              patchObject(editingConnectorId, { label: connectorLabelDraft.trim() });
+              setEditingConnectorId(null);
+            }}
+            className="px-2 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold"
+          >
+            Save
+          </button>
         </div>
       )}
 
@@ -2042,6 +2551,16 @@ export default function App() {
                   <button onClick={() => { duplicateSelected(); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
                     <Plus size={13} /> Duplicate <span className="ml-auto opacity-50 text-[10px]">Ctrl+D</span>
                   </button>
+                  {selectedIds.length >= 2 && (
+                    <button onClick={() => { groupSelected(); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                      <Layers size={13} /> Group <span className="ml-auto opacity-50 text-[10px]">Ctrl+G</span>
+                    </button>
+                  )}
+                  {selectedIds.some((id) => Boolean(nodesById.get(id)?.groupId)) && (
+                    <button onClick={() => { ungroupSelected(); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                      <Layers size={13} /> Ungroup <span className="ml-auto opacity-50 text-[10px]">⇧G</span>
+                    </button>
+                  )}
                   <button onClick={() => { shiftLayerBulk("front"); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
                     <ArrowUp size={13} /> Bring to Front
                   </button>
@@ -2073,7 +2592,15 @@ export default function App() {
             <>
               {canEdit && (
                 <>
-                  <button onClick={() => { pasteClipboard(); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
+                  <button
+                    onClick={() => {
+                      void pasteImageFromClipboard().then((handled) => {
+                        if (!handled) pasteClipboard();
+                      });
+                      setContextMenu(null);
+                    }}
+                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left"
+                  >
                     <Clipboard size={13} /> Paste <span className="ml-auto opacity-50 text-[10px]">Ctrl+V</span>
                   </button>
                   <button onClick={() => { insertObjectAtCenter({ type: "sticky", w: 180, h: 160, text: "New note", color: "#FEF08A", align: "left" }); setContextMenu(null); }} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600 hover:text-white text-left">
@@ -2337,7 +2864,7 @@ export default function App() {
         {/* Layer 1: Frames */}
         <div className="pointer-events-auto">{visibleFrames.map(renderNode)}</div>
 
-        {/* Layer 2: Dynamic Curved SVG Connectors + Live Preview + Alignment Guides */}
+        {/* Layer 2: Dynamic Curved SVG Connectors + Freehand Strokes + Live Preview + Alignment Guides */}
         <svg className="absolute top-0 left-0 overflow-visible pointer-events-none" width={1} height={1}>
           <defs>
             <marker id="mirro-arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
@@ -2354,18 +2881,25 @@ export default function App() {
             const dash = c.strokeStyle === "dashed" ? "7 5" : undefined;
 
             let d = "";
+            let mx = 0;
+            let my = 0;
             if (c.fromId && c.toId) {
               const a = nodesById.get(c.fromId);
               const b = nodesById.get(c.toId);
               if (!a || !b || a.hidden || b.hidden) return null;
               const start = getEdgeAnchor(a, b.x + b.w / 2, b.y + b.h / 2);
               const end = getEdgeAnchor(b, a.x + a.w / 2, a.y + a.h / 2);
-              const mx = (start.x + end.x) / 2;
+              mx = (start.x + end.x) / 2;
+              my = (start.y + end.y) / 2;
               d = `M ${start.x} ${start.y} C ${mx} ${start.y}, ${mx} ${end.y}, ${end.x} ${end.y}`;
             } else {
               const y = c.y + (c.h || 4) / 2;
+              mx = c.x + Math.max(12, c.w) / 2;
+              my = y;
               d = `M ${c.x} ${y} L ${c.x + Math.max(12, c.w)} ${y}`;
             }
+
+            const labelText = (c.label || c.text || "").trim();
 
             return (
               <g key={c.id}>
@@ -2377,8 +2911,18 @@ export default function App() {
                   className="pointer-events-auto cursor-pointer"
                   onMouseDown={(e) => {
                     e.stopPropagation();
+                    if (tool === "eraser" && canEdit && !c.locked) {
+                      deleteIds([c.id]);
+                      return;
+                    }
                     setSelectedIds([c.id]);
                     setEditingId(null);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    if (!canEdit) return;
+                    setEditingConnectorId(c.id);
+                    setConnectorLabelDraft(labelText);
                   }}
                   onContextMenu={(e) => openContextMenu(e, c.id)}
                 />
@@ -2390,9 +2934,79 @@ export default function App() {
                   strokeDasharray={dash}
                   markerEnd={isSel ? "url(#mirro-arrow-sel)" : "url(#mirro-arrow)"}
                 />
+                {labelText && (
+                  <g
+                    className="pointer-events-auto cursor-pointer"
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      if (!canEdit) return;
+                      setEditingConnectorId(c.id);
+                      setConnectorLabelDraft(labelText);
+                    }}
+                  >
+                    <rect
+                      x={mx - 38}
+                      y={my - 11}
+                      width={76}
+                      height={22}
+                      rx={6}
+                      fill={darkMode ? "#0F172A" : "#FFFFFF"}
+                      stroke={col}
+                      strokeWidth={1}
+                    />
+                    <text
+                      x={mx}
+                      y={my + 1}
+                      textAnchor="middle"
+                      dominantBaseline="middle"
+                      fontSize={11}
+                      fill={darkMode ? "#E2E8F0" : "#0F172A"}
+                    >
+                      {labelText}
+                    </text>
+                  </g>
+                )}
               </g>
             );
           })}
+
+          {visibleStrokes.map((s) => {
+            if (!s.points?.length) return null;
+            const isSel = selectedIds.includes(s.id);
+            return (
+              <path
+                key={s.id}
+                d={pointsToSvgPath(s.points)}
+                fill="none"
+                stroke={isSel ? "#6366F1" : s.strokeColor || (s.isHighlighter ? "#FACC15" : "#0F172A")}
+                strokeWidth={resolveStrokeWidth(s)}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                opacity={s.isHighlighter ? 0.35 : typeof s.opacity === "number" ? s.opacity : 1}
+                className="pointer-events-auto cursor-pointer"
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  if (tool === "eraser" && canEdit) {
+                    eraseAtWorldPoint(toWorld(e.clientX, e.clientY), s.id);
+                    return;
+                  }
+                  setSelectedIds([s.id]);
+                }}
+              />
+            );
+          })}
+
+          {draftStroke && (
+            <path
+              d={pointsToSvgPath(draftStroke.points)}
+              fill="none"
+              stroke={draftStroke.color}
+              strokeWidth={draftStroke.width}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              opacity={draftStroke.isHighlighter ? 0.35 : 1}
+            />
+          )}
 
           {arrowPreview && (
             <path
@@ -2414,7 +3028,7 @@ export default function App() {
           )}
         </svg>
 
-        {/* Layer 3: Shapes, Stickies, Text */}
+        {/* Layer 3: Shapes, Stickies, Text, Images */}
         <div className="pointer-events-auto">{visibleNodes.map(renderNode)}</div>
 
         {/* Marquee Multi-Select Box */}
@@ -2570,6 +3184,16 @@ export default function App() {
           </div>
         ))}
       </div>
+
+      {shareOpen && (
+        <ShareModal
+          boardId={boardId}
+          token={token}
+          role={role}
+          darkMode={darkMode}
+          onClose={() => setShareOpen(false)}
+        />
+      )}
     </div>
   );
 }

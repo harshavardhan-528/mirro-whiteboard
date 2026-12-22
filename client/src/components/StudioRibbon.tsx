@@ -25,6 +25,7 @@ import {
   SWATCHES,
   type StrokeStyle,
   TEXT_SWATCHES,
+  type Tool,
   resolveFontSize,
   resolveRadius,
   resolveStrokeStyle,
@@ -37,6 +38,9 @@ export type AlignMode = "left" | "centerX" | "right" | "top" | "centerY" | "bott
 interface StudioRibbonProps {
   darkMode: boolean;
   canEdit: boolean;
+  activeTool?: Tool;
+  penColor?: string;
+  onChangePenColor?: (color: string) => void;
   selectedObjs: BoardObject[];
   snapToGrid: boolean;
   onToggleGrid: () => void;
@@ -47,6 +51,9 @@ interface StudioRibbonProps {
   onDuplicate: () => void;
   onDelete: () => void;
 }
+
+const INK_SWATCHES = ["#0F172A", "#4F46E5", "#DC2626", "#059669", "#D97706", "#FACC15", "#FFFFFF"];
+const STROKE_WIDTHS = [2, 3, 6, 12, 18];
 
 const AlignIcon = ({ kind }: { kind: AlignMode }) => {
   const s = "currentColor";
@@ -119,6 +126,9 @@ const AlignIcon = ({ kind }: { kind: AlignMode }) => {
 export default function StudioRibbon({
   darkMode,
   canEdit,
+  activeTool = "select",
+  penColor = "#0F172A",
+  onChangePenColor,
   selectedObjs,
   snapToGrid,
   onToggleGrid,
@@ -145,7 +155,62 @@ export default function StudioRibbon({
     ? "bg-slate-800 border-slate-700 text-slate-100"
     : "bg-slate-50 border-slate-200 text-slate-800";
 
-  // Empty selection: show lightweight canvas controls & tip
+  const hasStrokeSelected = selectedObjs.some((o) => o.type === "stroke");
+  const isDrawingTool = activeTool === "pen" || activeTool === "highlighter";
+
+  const renderInkControls = (primaryStroke?: BoardObject) => {
+    const activeInkColor = primaryStroke
+      ? primaryStroke.strokeColor || (primaryStroke.isHighlighter ? "#FACC15" : "#0F172A")
+      : activeTool === "highlighter"
+      ? "#FACC15"
+      : penColor;
+
+    return (
+      <div className="flex items-center gap-1 shrink-0">
+        <span className="text-[10px] font-semibold uppercase tracking-wider opacity-60 mr-0.5">Ink</span>
+        {INK_SWATCHES.map((hex) => (
+          <button
+            key={hex}
+            type="button"
+            onClick={() => {
+              if (activeTool === "pen") onChangePenColor?.(hex);
+              if (hasStrokeSelected) onPatchSelected({ strokeColor: hex });
+            }}
+            style={{ backgroundColor: hex }}
+            className={`w-4 h-4 rounded-full border transition ${
+              activeInkColor.toUpperCase() === hex
+                ? "ring-2 ring-indigo-500 ring-offset-1 scale-110 border-white"
+                : "border-slate-400/50 hover:scale-105"
+            }`}
+            title={`Ink ${hex}`}
+          />
+        ))}
+        {hasStrokeSelected && (
+          <div className="flex items-center gap-0.5 ml-1">
+            {STROKE_WIDTHS.map((w) => (
+              <button
+                key={w}
+                type="button"
+                onClick={() => onPatchSelected({ strokeWidth: w })}
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                  (primaryStroke?.strokeWidth || 3) === w
+                    ? "bg-indigo-600 text-white border-indigo-600"
+                    : darkMode
+                    ? "border-slate-700 hover:bg-slate-800"
+                    : "border-slate-200 hover:bg-slate-100"
+                }`}
+                title={`Stroke ${w}px`}
+              >
+                {w}px
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // Empty selection (or drawing tool active): show ink controls for pen/highlighter, else canvas controls
   if (selectedObjs.length === 0 || !canEdit) {
     return (
       <div
@@ -153,6 +218,12 @@ export default function StudioRibbon({
         className={`fixed top-12 left-0 right-0 z-30 h-11 px-4 border-b flex items-center justify-between text-xs gap-3 overflow-x-auto ${barCls}`}
       >
         <div className="flex items-center gap-2 shrink-0">
+          {canEdit && isDrawingTool && (
+            <>
+              {renderInkControls()}
+              <div className={divCls} />
+            </>
+          )}
           <button onClick={onToggleGrid} className={btnCls(snapToGrid)} title="Toggle 20px snap grid">
             <Grid size={14} className="mr-1" />
             <span className="font-medium">{snapToGrid ? "Grid Snap: On" : "Grid Snap: Off"}</span>
@@ -164,9 +235,57 @@ export default function StudioRibbon({
         </div>
         <div className="text-[11px] opacity-60 truncate">
           {canEdit
-            ? "Double-click a shape to edit text · Drag empty canvas to multi-select · Hold Space to pan · Right-click for menu"
+            ? isDrawingTool
+              ? "Drag on canvas to sketch · Pick ink color above · Esc or V to return to Select"
+              : "Double-click a shape to edit text · Drag empty canvas to multi-select · Hold Space to pan · Right-click for menu"
             : "Read-only / Commenter mode — switch to Owner or Editor to unlock formatting"}
         </div>
+      </div>
+    );
+  }
+
+  // Stroke-only selection
+  if (selectedObjs.length === 1 && selectedObjs[0].type === "stroke") {
+    const strokeObj = selectedObjs[0];
+    const opacityPct = Math.round((typeof strokeObj.opacity === "number" ? strokeObj.opacity : 1) * 100);
+    return (
+      <div
+        onMouseDown={(e) => e.stopPropagation()}
+        className={`fixed top-12 left-0 right-0 z-30 h-11 px-4 border-b flex items-center gap-2 text-xs overflow-x-auto ${barCls}`}
+      >
+        <span className="font-semibold text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-500 shrink-0">
+          {strokeObj.isHighlighter ? "Highlighter" : "Pen Stroke"}
+        </span>
+        <div className={divCls} />
+        {renderInkControls(strokeObj)}
+        <div className={divCls} />
+        <label className="flex items-center gap-1 text-[10px] opacity-80 shrink-0" title={`Opacity ${opacityPct}%`}>
+          {opacityPct}%
+          <input
+            type="range"
+            min={15}
+            max={100}
+            value={opacityPct}
+            onChange={(e) => onPatchSelected({ opacity: Number(e.target.value) / 100 })}
+            className="w-12 accent-indigo-600"
+          />
+        </label>
+        <div className={divCls} />
+        <button onClick={() => onShiftLayer("front")} className={btnCls(false)} title="Bring to Front">
+          <ArrowUp size={14} />
+        </button>
+        <button onClick={() => onShiftLayer("back")} className={btnCls(false)} title="Send to Back">
+          <ArrowDown size={14} />
+        </button>
+        <button onClick={onDuplicate} className={btnCls(false)} title="Duplicate (Ctrl+D)">
+          <Copy size={14} />
+        </button>
+        <button
+          onClick={onDelete}
+          className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-500 text-[11px] font-semibold shrink-0"
+        >
+          <Trash2 size={13} /> Delete
+        </button>
       </div>
     );
   }
@@ -226,7 +345,7 @@ export default function StudioRibbon({
 
   // Multi-selection bulk align / distribute ribbon
   if (selectedObjs.length >= 2) {
-    const canDist = selectedObjs.filter((o) => o.type !== "connector").length >= 3;
+    const canDist = selectedObjs.filter((o) => o.type !== "connector" && o.type !== "stroke").length >= 3;
     const allLocked = selectedObjs.every((o) => o.locked);
     return (
       <div
