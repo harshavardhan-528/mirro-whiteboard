@@ -2,11 +2,57 @@ import "dotenv/config";
 import express, { Request, Response, NextFunction } from "express";
 import http from "http";
 import cors from "cors";
-import { WebSocketServer, WebSocket } from "ws";
+import { WebSocketServer, WebSocket, type RawData } from "ws";
 import * as Y from "yjs";
-import jwt from "jsonwebtoken";
 import { v4 as uuidv4 } from "uuid";
 import { clusterStickies, textToDiagram, summarizeBoard, BoardObject } from "./ai";
+import {
+  type RequestAuth,
+  type Role,
+  generateShareToken,
+  hashPassword,
+  isBoardTokenPayload,
+  isShareableRole,
+  isUserTokenPayload,
+  signBoardToken,
+  signUserToken,
+  verifyPassword,
+  verifyToken,
+} from "./auth";
+import {
+  DuplicateEmailError,
+  type PublicUser,
+  type VersionMeta,
+  type VersionSnapshot,
+  addOrUpgradeBoardMember,
+  clearVersions,
+  closeDb,
+  countBoards,
+  countUsers,
+  createBoard,
+  createBoardShare,
+  createUser,
+  deleteBoard,
+  deleteVersion,
+  getBoardMemberRole,
+  getShareByToken,
+  getStorageMode,
+  getUserByEmail,
+  getUserById,
+  getVersionById,
+  initDb,
+  isShareActive,
+  listBoardMembers,
+  listBoardShares,
+  listBoardsForUser,
+  listVersions,
+  loadBoard,
+  removeBoardMember,
+  revokeBoardShare,
+  saveBoardState,
+  saveVersion,
+  updateBoardMemberRole,
+} from "./db";
 
 const PORT = Number(process.env.PORT || 4000);
 const JWT_SECRET = process.env.JWT_SECRET || "dev-secret";
@@ -14,36 +60,35 @@ const ENABLE_EVAL_HOOKS = process.env.ENABLE_EVAL_HOOKS === "true";
 const LLM_ENABLED = Boolean(
   process.env.LLM_API_URL && process.env.LLM_API_KEY && process.env.LLM_MODEL
 );
+const SAVE_DEBOUNCE_MS = 400;
 
-type Role = "owner" | "editor" | "commenter" | "viewer";
 type ObjectType = "sticky" | "rect" | "ellipse" | "text" | "connector" | "frame";
 
-interface AuthPayload {
+interface WsClientMeta {
   userId: string;
-  boardId: string;
   role: Role;
-  name: string;
-}
-
-interface VersionSnapshot {
-  id: string;
-  label: string;
-  createdAt: number;
-  objectCount: number;
-  update: Uint8Array;
+  shareId?: string;
 }
 
 interface BoardRoom {
   doc: Y.Doc;
   clients: Set<WebSocket>;
+  clientMeta: WeakMap<WebSocket, WsClientMeta>;
   members: Map<string, Role>;
 }
 
-const rooms = new Map<string, BoardRoom>();
-const boardVersions = new Map<string, VersionSnapshot[]>();
-const boardUpdateCounts = new Map<string, number>();
+type AuthedUserRequest = Request & { user: PublicUser };
+type AuthedBoardRequest = Request & { auth: RequestAuth };
 
-function toVersionMeta(s: VersionSnapshot) {
+const rooms = new Map<string, BoardRoom>();
+const roomLoading = new Map<string, Promise<BoardRoom>>();
+const boardUpdateCounts = new Map<string, number>();
+const saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const saveQueues = new Map<string, Promise<void>>();
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function toVersionMeta(s: VersionSnapshot): VersionMeta {
   return {
     id: s.id,
     label: s.label,
@@ -52,30 +97,120 @@ function toVersionMeta(s: VersionSnapshot) {
   };
 }
 
-function createSnapshot(boardId: string, doc: Y.Doc, label = "Auto-save"): VersionSnapshot {
-  const list = boardVersions.get(boardId) || [];
-  const objCount = doc.getMap("objects").size;
+function readBoardTitle(doc: Y.Doc): string {
+  const raw = doc.getMap<unknown>("meta").get("title");
+  return typeof raw === "string" && raw.trim() ? raw.trim().slice(0, 120) : "Untitled Board";
+}
+
+function toBuffer(data: RawData): Buffer {
+  if (Buffer.isBuffer(data)) return data;
+  if (Array.isArray(data)) return Buffer.concat(data);
+  return Buffer.from(data);
+}
+
+function disconnectClients(
+  boardId: string,
+  predicate: (meta: WsClientMeta) => boolean,
+  code: number,
+  reason: string
+): void {
+  const room = rooms.get(boardId);
+  if (!room) return;
+  for (const ws of Array.from(room.clients)) {
+    const meta = room.clientMeta.get(ws);
+    if (meta && predicate(meta) && ws.readyState === WebSocket.OPEN) {
+      ws.close(code, reason);
+    }
+  }
+}
+
+function flushBoardSave(boardId: string): Promise<void> {
+  const timer = saveTimers.get(boardId);
+  if (timer) {
+    clearTimeout(timer);
+    saveTimers.delete(boardId);
+  }
+  const room = rooms.get(boardId);
+  if (!room) return Promise.resolve();
+
+  const prev = saveQueues.get(boardId) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      if (!rooms.has(boardId)) return;
+      const state = Y.encodeStateAsUpdate(room.doc);
+      const objectCount = room.doc.getMap("objects").size;
+      await saveBoardState(boardId, readBoardTitle(room.doc), state, objectCount);
+    });
+
+  const cleanup = () => {
+    if (saveQueues.get(boardId) === next) saveQueues.delete(boardId);
+  };
+  saveQueues.set(boardId, next);
+  next.then(cleanup, cleanup);
+  return next;
+}
+
+function scheduleBoardSave(boardId: string): void {
+  const existing = saveTimers.get(boardId);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    saveTimers.delete(boardId);
+    void flushBoardSave(boardId).catch((err) => {
+      console.error(`[db] failed to persist board ${boardId}:`, err);
+    });
+  }, SAVE_DEBOUNCE_MS);
+  saveTimers.set(boardId, timer);
+}
+
+async function flushAllPendingSaves(): Promise<void> {
+  const boardIds = new Set<string>([...saveTimers.keys(), ...saveQueues.keys()]);
+  await Promise.allSettled(Array.from(boardIds, (id) => flushBoardSave(id)));
+}
+
+async function createSnapshot(
+  boardId: string,
+  doc: Y.Doc,
+  label = "Auto-save"
+): Promise<VersionSnapshot> {
+  await flushBoardSave(boardId);
   const snapshot: VersionSnapshot = {
     id: uuidv4(),
     label,
     createdAt: Date.now(),
-    objectCount: objCount,
+    objectCount: doc.getMap("objects").size,
     update: Y.encodeStateAsUpdate(doc),
   };
-  list.unshift(snapshot);
-  boardVersions.set(boardId, list.slice(0, 30));
+  await saveVersion(boardId, snapshot, 30);
   boardUpdateCounts.set(boardId, 0);
   return snapshot;
 }
 
-function getOrCreateRoom(boardId: string): BoardRoom {
-  let room = rooms.get(boardId);
-  if (!room) {
+async function getOrCreateRoom(boardId: string): Promise<BoardRoom> {
+  const existing = rooms.get(boardId);
+  if (existing) return existing;
+
+  const inflight = roomLoading.get(boardId);
+  if (inflight) return inflight;
+
+  const promise = (async () => {
     const doc = new Y.Doc();
     doc.getMap("objects");
     doc.getMap("comments");
     doc.getMap("meta");
+
+    const saved = await loadBoard(boardId);
+    if (saved?.state && saved.state.byteLength > 0) {
+      Y.applyUpdate(doc, saved.state, "db-load");
+    }
+    if (saved?.title && typeof doc.getMap("meta").get("title") !== "string") {
+      doc.transact(() => {
+        doc.getMap<unknown>("meta").set("title", saved.title);
+      }, "db-load");
+    }
+
     const clients = new Set<WebSocket>();
+    const clientMeta = new WeakMap<WebSocket, WsClientMeta>();
     doc.on("update", (update: Uint8Array, origin: unknown) => {
       for (const ws of clients) {
         if (ws !== origin && ws.readyState === WebSocket.OPEN) {
@@ -83,48 +218,145 @@ function getOrCreateRoom(boardId: string): BoardRoom {
         }
       }
 
+      if (origin === "db-load") return;
+
+      scheduleBoardSave(boardId);
+
       if (origin !== "restore-version") {
         const count = (boardUpdateCounts.get(boardId) || 0) + 1;
         boardUpdateCounts.set(boardId, count);
         if (count >= 20) {
-          createSnapshot(boardId, doc, `Auto-save (${count} updates)`);
+          boardUpdateCounts.set(boardId, 0);
+          void createSnapshot(boardId, doc, "Auto-save (20 updates)").catch((err) => {
+            console.error(`[db] auto-snapshot failed for ${boardId}:`, err);
+          });
         }
       }
     });
-    room = { doc, clients, members: new Map() };
+
+    const room: BoardRoom = { doc, clients, clientMeta, members: new Map() };
     rooms.set(boardId, room);
+    return room;
+  })();
+
+  roomLoading.set(boardId, promise);
+  try {
+    return await promise;
+  } finally {
+    roomLoading.delete(boardId);
   }
-  return room;
 }
 
-function signToken(payload: AuthPayload): string {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: "7d" });
+function extractBearer(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header?.startsWith("Bearer ")) return null;
+  const token = header.slice(7).trim();
+  return token || null;
 }
 
-function requireAuth(allowedRoles: Role[]) {
-  return (req: Request, res: Response, next: NextFunction) => {
-    const header = req.headers.authorization;
-    if (!header?.startsWith("Bearer ")) {
+async function resolveOptionalUser(req: Request): Promise<PublicUser | null> {
+  const token = extractBearer(req);
+  if (!token) return null;
+  const decoded = verifyToken(token, JWT_SECRET);
+  if (!decoded || !isUserTokenPayload(decoded)) return null;
+  return getUserById(decoded.userId);
+}
+
+async function resolveBoardAuth(
+  token: string,
+  boardId: string
+): Promise<{ ok: true; auth: RequestAuth } | { ok: false; status: number; error: string }> {
+  const decoded = verifyToken(token, JWT_SECRET);
+  if (!decoded) {
+    return { ok: false, status: 401, error: "Invalid token" };
+  }
+
+  if (isUserTokenPayload(decoded)) {
+    const user = await getUserById(decoded.userId);
+    if (!user) return { ok: false, status: 401, error: "User not found" };
+    const role = await getBoardMemberRole(boardId, user.id);
+    if (!role) return { ok: false, status: 403, error: "Access denied for this board" };
+    return {
+      ok: true,
+      auth: {
+        kind: "user",
+        userId: user.id,
+        boardId,
+        role,
+        name: user.name,
+      },
+    };
+  }
+
+  if (isBoardTokenPayload(decoded)) {
+    if (decoded.boardId !== boardId) {
+      return { ok: false, status: 403, error: "Token does not match board" };
+    }
+    if (decoded.shareId) {
+      const active = await isShareActive(boardId, decoded.shareId);
+      if (!active) return { ok: false, status: 403, error: "Share link has been revoked" };
+    }
+    return {
+      ok: true,
+      auth: {
+        kind: "board",
+        userId: decoded.userId,
+        boardId: decoded.boardId,
+        role: decoded.role,
+        name: decoded.name,
+        shareId: decoded.shareId,
+      },
+    };
+  }
+
+  return { ok: false, status: 401, error: "Invalid token payload" };
+}
+
+function requireUserAuth() {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const token = extractBearer(req);
+    if (!token) {
       res.status(401).json({ error: "Missing Bearer token" });
       return;
     }
-    try {
-      const token = header.slice(7);
-      const decoded = jwt.verify(token, JWT_SECRET) as AuthPayload;
-      const paramBoardId = req.params.board_id ? String(req.params.board_id) : undefined;
-      if (paramBoardId && decoded.boardId !== paramBoardId) {
-        res.status(403).json({ error: "Token does not match board" });
-        return;
-      }
-      if (!allowedRoles.includes(decoded.role)) {
-        res.status(403).json({ error: `Role '${decoded.role}' not permitted` });
-        return;
-      }
-      (req as Request & { auth?: AuthPayload }).auth = decoded;
-      next();
-    } catch {
-      res.status(401).json({ error: "Invalid token" });
+    const decoded = verifyToken(token, JWT_SECRET);
+    if (!decoded || !isUserTokenPayload(decoded)) {
+      res.status(401).json({ error: "Account login required" });
+      return;
     }
+    const user = await getUserById(decoded.userId);
+    if (!user) {
+      res.status(401).json({ error: "User account not found" });
+      return;
+    }
+    (req as AuthedUserRequest).user = user;
+    next();
+  };
+}
+
+function requireAuth(allowedRoles: Role[]) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const token = extractBearer(req);
+    if (!token) {
+      res.status(401).json({ error: "Missing Bearer token" });
+      return;
+    }
+    const boardId = String(req.params.board_id || "");
+    if (!boardId) {
+      res.status(400).json({ error: "Missing board ID" });
+      return;
+    }
+    const resolved = await resolveBoardAuth(token, boardId);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.error });
+      return;
+    }
+    if (!allowedRoles.includes(resolved.auth.role)) {
+      res.status(403).json({ error: `Role '${resolved.auth.role}' not permitted` });
+      return;
+    }
+    (req as AuthedBoardRequest).auth = resolved.auth;
+    next();
   };
 }
 
@@ -137,20 +369,352 @@ const app = express();
 app.use(cors(allowedOrigins?.length ? { origin: allowedOrigins } : undefined));
 app.use(express.json());
 
-app.get("/health", (_req, res) => {
+app.get("/health", async (_req, res) => {
+  const [boards, users] = await Promise.all([countBoards(), countUsers()]);
   res.json({
     status: "ok",
-    boards: rooms.size,
+    storage: getStorageMode(),
+    boards,
+    users,
+    activeRooms: rooms.size,
     evalHooks: ENABLE_EVAL_HOOKS,
     llmEnabled: LLM_ENABLED,
   });
 });
 
+// --- AUTH (register, login, profile) ---
+app.post("/api/auth/register", async (req, res) => {
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+  const name = String(req.body?.name || "").trim().slice(0, 80);
+
+  if (!EMAIL_RE.test(email)) {
+    res.status(400).json({ error: "Please enter a valid email address" });
+    return;
+  }
+  if (!name) {
+    res.status(400).json({ error: "Name is required" });
+    return;
+  }
+  if (password.length < 8) {
+    res.status(400).json({ error: "Password must be at least 8 characters" });
+    return;
+  }
+
+  const passwordHash = await hashPassword(password);
+  try {
+    const user = await createUser({
+      id: uuidv4(),
+      email,
+      name,
+      passwordHash,
+    });
+    const token = signUserToken(
+      { userId: user.id, email: user.email, name: user.name },
+      JWT_SECRET
+    );
+    res.status(201).json({ token, user });
+  } catch (err) {
+    if (err instanceof DuplicateEmailError) {
+      res.status(409).json({ error: err.message });
+      return;
+    }
+    throw err;
+  }
+});
+
+app.post("/api/auth/login", async (req, res) => {
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+
+  if (!email || !password) {
+    res.status(400).json({ error: "Email and password are required" });
+    return;
+  }
+
+  const user = await getUserByEmail(email);
+  if (!user) {
+    res.status(401).json({ error: "Invalid email or password" });
+    return;
+  }
+
+  const ok = await verifyPassword(password, user.passwordHash);
+  if (!ok) {
+    res.status(401).json({ error: "Invalid email or password" });
+    return;
+  }
+
+  const token = signUserToken(
+    { userId: user.id, email: user.email, name: user.name },
+    JWT_SECRET
+  );
+  res.json({
+    token,
+    user: {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      createdAt: user.createdAt,
+    },
+  });
+});
+
+app.get("/api/auth/me", requireUserAuth(), (req, res) => {
+  const user = (req as AuthedUserRequest).user;
+  res.json({ user });
+});
+
+// --- MULTI-BOARD DASHBOARD ---
+app.get("/api/boards", requireUserAuth(), async (req, res) => {
+  const user = (req as AuthedUserRequest).user;
+  const boards = await listBoardsForUser(user.id);
+  res.json({ boards });
+});
+
+app.post("/api/boards", requireUserAuth(), async (req, res) => {
+  const user = (req as AuthedUserRequest).user;
+  const title = String(req.body?.title || "Untitled Board").trim().slice(0, 120) || "Untitled Board";
+  const boardId = uuidv4();
+
+  const board = await createBoard({ id: boardId, title, ownerId: user.id });
+  const room = await getOrCreateRoom(boardId);
+  room.doc.transact(() => {
+    room.doc.getMap<unknown>("meta").set("title", board.title);
+  }, "rest-api");
+  await createSnapshot(boardId, room.doc, "Initial board created");
+
+  res.status(201).json({ board });
+});
+
+app.patch(
+  "/api/boards/:board_id",
+  requireAuth(["owner", "editor"]),
+  async (req, res) => {
+    const boardId = String(req.params.board_id);
+    const title = String(req.body?.title || "").trim().slice(0, 120);
+    if (!title) {
+      res.status(400).json({ error: "Title is required" });
+      return;
+    }
+    const room = await getOrCreateRoom(boardId);
+    room.doc.transact(() => {
+      room.doc.getMap<unknown>("meta").set("title", title);
+    }, "rest-api");
+    await flushBoardSave(boardId);
+    res.json({ id: boardId, title });
+  }
+);
+
+app.delete(
+  "/api/boards/:board_id",
+  requireAuth(["owner"]),
+  async (req, res) => {
+    const boardId = String(req.params.board_id);
+
+    const timer = saveTimers.get(boardId);
+    if (timer) {
+      clearTimeout(timer);
+      saveTimers.delete(boardId);
+    }
+
+    disconnectClients(boardId, () => true, 4004, "Board deleted");
+    const removedRoom = rooms.get(boardId);
+    rooms.delete(boardId);
+    boardUpdateCounts.delete(boardId);
+
+    const pendingSave = saveQueues.get(boardId);
+    if (pendingSave) {
+      await pendingSave.catch(() => {});
+    }
+    removedRoom?.doc.destroy();
+
+    const deleted = await deleteBoard(boardId);
+    if (!deleted) {
+      res.status(404).json({ error: "Board not found" });
+      return;
+    }
+    res.json({ deleted: true, id: boardId });
+  }
+);
+
+// --- MEMBERS ---
+app.get(
+  "/api/boards/:board_id/members",
+  requireAuth(["owner", "editor", "commenter", "viewer"]),
+  async (req, res) => {
+    const members = await listBoardMembers(String(req.params.board_id));
+    res.json({ members });
+  }
+);
+
+app.patch(
+  "/api/boards/:board_id/members/:user_id",
+  requireAuth(["owner"]),
+  async (req, res) => {
+    const boardId = String(req.params.board_id);
+    const targetUserId = String(req.params.user_id);
+    const nextRole = req.body?.role;
+
+    if (!isShareableRole(nextRole)) {
+      res.status(400).json({ error: "Role must be editor, commenter, or viewer" });
+      return;
+    }
+
+    const currentRole = await getBoardMemberRole(boardId, targetUserId);
+    if (!currentRole) {
+      res.status(404).json({ error: "Member not found" });
+      return;
+    }
+    if (currentRole === "owner") {
+      res.status(400).json({ error: "Cannot change the board owner's role" });
+      return;
+    }
+
+    await updateBoardMemberRole(boardId, targetUserId, nextRole);
+    disconnectClients(boardId, (m) => m.userId === targetUserId, 4003, "Role updated");
+    res.json({ userId: targetUserId, role: nextRole });
+  }
+);
+
+app.delete(
+  "/api/boards/:board_id/members/:user_id",
+  requireAuth(["owner", "editor", "commenter", "viewer"]),
+  async (req, res) => {
+    const auth = (req as AuthedBoardRequest).auth;
+    const boardId = String(req.params.board_id);
+    const targetUserId = String(req.params.user_id);
+
+    const isSelf = auth.kind === "user" && auth.userId === targetUserId;
+    if (auth.role !== "owner" && !isSelf) {
+      res.status(403).json({ error: "Only the board owner can remove other members" });
+      return;
+    }
+
+    const currentRole = await getBoardMemberRole(boardId, targetUserId);
+    if (!currentRole) {
+      res.status(404).json({ error: "Member not found" });
+      return;
+    }
+    if (currentRole === "owner") {
+      res.status(400).json({ error: "The board owner cannot be removed" });
+      return;
+    }
+
+    await removeBoardMember(boardId, targetUserId);
+    disconnectClients(boardId, (m) => m.userId === targetUserId, 4003, "Removed from board");
+    res.json({ removed: true, userId: targetUserId });
+  }
+);
+
+// --- REVOCABLE SHARE LINKS ---
+app.get(
+  "/api/boards/:board_id/shares",
+  requireAuth(["owner"]),
+  async (req, res) => {
+    const shares = await listBoardShares(String(req.params.board_id));
+    res.json({ shares });
+  }
+);
+
+app.post(
+  "/api/boards/:board_id/shares",
+  requireAuth(["owner"]),
+  async (req, res) => {
+    const auth = (req as AuthedBoardRequest).auth;
+    const boardId = String(req.params.board_id);
+    const role = req.body?.role;
+    const label = String(req.body?.label || "").trim().slice(0, 80);
+
+    if (!isShareableRole(role)) {
+      res.status(400).json({ error: "Share role must be editor, commenter, or viewer" });
+      return;
+    }
+
+    await flushBoardSave(boardId);
+    const existingBoard = await loadBoard(boardId);
+    if (!existingBoard) {
+      res.status(404).json({ error: "Board not found" });
+      return;
+    }
+
+    const share = await createBoardShare({
+      id: uuidv4(),
+      boardId,
+      token: generateShareToken(),
+      role,
+      label: label || `${role.charAt(0).toUpperCase() + role.slice(1)} link`,
+      createdBy: auth.kind === "user" ? auth.userId : null,
+    });
+
+    res.status(201).json({ share });
+  }
+);
+
+app.delete(
+  "/api/boards/:board_id/shares/:share_id",
+  requireAuth(["owner"]),
+  async (req, res) => {
+    const boardId = String(req.params.board_id);
+    const shareId = String(req.params.share_id);
+
+    const revoked = await revokeBoardShare(boardId, shareId);
+    if (!revoked) {
+      res.status(404).json({ error: "Active share link not found" });
+      return;
+    }
+    disconnectClients(boardId, (m) => m.shareId === shareId, 4003, "Share link revoked");
+    res.json({ revoked: true, id: shareId });
+  }
+);
+
+app.post("/api/shares/:share_token/redeem", async (req, res) => {
+  const shareToken = String(req.params.share_token || "").trim();
+  const found = await getShareByToken(shareToken);
+  if (!found) {
+    res.status(404).json({ error: "Share link is invalid or revoked" });
+    return;
+  }
+
+  const { share, boardTitle } = found;
+  const user = await resolveOptionalUser(req);
+  if (user) {
+    const effectiveRole = await addOrUpgradeBoardMember(share.boardId, user.id, share.role);
+    res.json({
+      boardId: share.boardId,
+      title: boardTitle,
+      role: effectiveRole,
+      joinedAsMember: true,
+    });
+    return;
+  }
+
+  const guestName = `Guest-${Math.floor(100 + Math.random() * 900)}`;
+  const guestId = `guest-${uuidv4().slice(0, 8)}`;
+  const boardToken = signBoardToken(
+    {
+      userId: guestId,
+      boardId: share.boardId,
+      role: share.role,
+      name: guestName,
+      shareId: share.id,
+    },
+    JWT_SECRET
+  );
+
+  res.json({
+    boardId: share.boardId,
+    title: boardTitle,
+    role: share.role,
+    token: boardToken,
+    joinedAsMember: false,
+  });
+});
+
 // --- EVAL HOOK 1: POST /api/eval/session ---
 if (ENABLE_EVAL_HOOKS) {
-  app.post("/api/eval/session", (_req, res) => {
+  app.post("/api/eval/session", async (_req, res) => {
     const board_id = uuidv4();
-    const room = getOrCreateRoom(board_id);
+    const room = await getOrCreateRoom(board_id);
 
     const roles: Role[] = ["owner", "editor", "commenter", "viewer"];
     const tokens: Record<string, string> = {};
@@ -158,15 +722,18 @@ if (ENABLE_EVAL_HOOKS) {
     for (const role of roles) {
       const userId = `${role}-${uuidv4().slice(0, 8)}`;
       room.members.set(userId, role);
-      tokens[`${role}_token`] = signToken({
-        userId,
-        boardId: board_id,
-        role,
-        name: role.toUpperCase(),
-      });
+      tokens[`${role}_token`] = signBoardToken(
+        {
+          userId,
+          boardId: board_id,
+          role,
+          name: role.toUpperCase(),
+        },
+        JWT_SECRET
+      );
     }
 
-    createSnapshot(board_id, room.doc, "Initial board created");
+    await createSnapshot(board_id, room.doc, "Initial board created");
 
     res.status(201).json({
       board_id,
@@ -182,28 +749,27 @@ if (ENABLE_EVAL_HOOKS) {
 app.get(
   "/api/boards/:board_id/meta",
   requireAuth(["owner", "editor", "commenter", "viewer"]),
-  (req, res) => {
-    const room = getOrCreateRoom(String(req.params.board_id));
-    const yMeta = room.doc.getMap<unknown>("meta");
-    res.json({
-      title: typeof yMeta.get("title") === "string" ? yMeta.get("title") : "Untitled Board",
-    });
+  async (req, res) => {
+    const room = await getOrCreateRoom(String(req.params.board_id));
+    res.json({ title: readBoardTitle(room.doc) });
   }
 );
 
 app.patch(
   "/api/boards/:board_id/meta",
   requireAuth(["owner", "editor"]),
-  (req, res) => {
+  async (req, res) => {
     const title = String(req.body?.title || "").trim().slice(0, 120);
     if (!title) {
       res.status(400).json({ error: "Title is required" });
       return;
     }
-    const room = getOrCreateRoom(String(req.params.board_id));
+    const boardId = String(req.params.board_id);
+    const room = await getOrCreateRoom(boardId);
     room.doc.transact(() => {
       room.doc.getMap<unknown>("meta").set("title", title);
     }, "rest-api");
+    await flushBoardSave(boardId);
     res.json({ title });
   }
 );
@@ -212,8 +778,8 @@ app.patch(
 app.get(
   "/api/boards/:board_id/objects",
   requireAuth(["owner", "editor", "commenter", "viewer"]),
-  (req, res) => {
-    const room = getOrCreateRoom(String(req.params.board_id));
+  async (req, res) => {
+    const room = await getOrCreateRoom(String(req.params.board_id));
     const yObjects = room.doc.getMap<Record<string, unknown>>("objects");
     res.json({ objects: Array.from(yObjects.values()) });
   }
@@ -223,8 +789,9 @@ app.get(
 app.post(
   "/api/boards/:board_id/objects",
   requireAuth(["owner", "editor"]),
-  (req, res) => {
-    const room = getOrCreateRoom(String(req.params.board_id));
+  async (req, res) => {
+    const boardId = String(req.params.board_id);
+    const room = await getOrCreateRoom(boardId);
     const yObjects = room.doc.getMap<Record<string, unknown>>("objects");
 
     const { type, x = 0, y = 0, w = 160, h = 100, text = "", ...rest } = req.body || {};
@@ -250,6 +817,7 @@ app.post(
     room.doc.transact(() => {
       yObjects.set(id, obj);
     }, "rest-api");
+    await flushBoardSave(boardId);
 
     res.status(201).json({ id });
   }
@@ -259,9 +827,10 @@ app.post(
 app.patch(
   "/api/boards/:board_id/objects/:id",
   requireAuth(["owner", "editor"]),
-  (req, res) => {
+  async (req, res) => {
+    const boardId = String(req.params.board_id);
     const objId = String(req.params.id);
-    const room = getOrCreateRoom(String(req.params.board_id));
+    const room = await getOrCreateRoom(boardId);
     const yObjects = room.doc.getMap<Record<string, unknown>>("objects");
     const existing = yObjects.get(objId);
 
@@ -280,6 +849,7 @@ app.patch(
     room.doc.transact(() => {
       yObjects.set(objId, updated);
     }, "rest-api");
+    await flushBoardSave(boardId);
 
     res.json({ id: existing.id });
   }
@@ -289,8 +859,8 @@ app.patch(
 app.get(
   "/api/boards/:board_id/comments",
   requireAuth(["owner", "editor", "commenter", "viewer"]),
-  (req, res) => {
-    const room = getOrCreateRoom(String(req.params.board_id));
+  async (req, res) => {
+    const room = await getOrCreateRoom(String(req.params.board_id));
     const yComments = room.doc.getMap<Record<string, unknown>>("comments");
     res.json({ comments: Array.from(yComments.values()) });
   }
@@ -299,15 +869,16 @@ app.get(
 app.post(
   "/api/boards/:board_id/comments",
   requireAuth(["owner", "editor", "commenter"]),
-  (req, res) => {
-    const auth = (req as Request & { auth: AuthPayload }).auth;
+  async (req, res) => {
+    const auth = (req as AuthedBoardRequest).auth;
     const text = String(req.body?.text || "").trim();
     if (!text) {
       res.status(400).json({ error: "Comment text is required" });
       return;
     }
 
-    const room = getOrCreateRoom(String(req.params.board_id));
+    const boardId = String(req.params.board_id);
+    const room = await getOrCreateRoom(boardId);
     const yComments = room.doc.getMap<Record<string, unknown>>("comments");
     const comment: Record<string, unknown> = {
       id: uuidv4(),
@@ -327,6 +898,7 @@ app.post(
     room.doc.transact(() => {
       yComments.set(String(comment.id), comment);
     }, "comment-api");
+    await flushBoardSave(boardId);
 
     res.status(201).json(comment);
   }
@@ -335,10 +907,11 @@ app.post(
 app.patch(
   "/api/boards/:board_id/comments/:comment_id",
   requireAuth(["owner", "editor", "commenter"]),
-  (req, res) => {
-    const auth = (req as Request & { auth: AuthPayload }).auth;
+  async (req, res) => {
+    const auth = (req as AuthedBoardRequest).auth;
+    const boardId = String(req.params.board_id);
     const commentId = String(req.params.comment_id);
-    const room = getOrCreateRoom(String(req.params.board_id));
+    const room = await getOrCreateRoom(boardId);
     const yComments = room.doc.getMap<Record<string, unknown>>("comments");
     const existing = yComments.get(commentId);
 
@@ -369,6 +942,7 @@ app.patch(
     room.doc.transact(() => {
       yComments.set(commentId, updated);
     }, "comment-api");
+    await flushBoardSave(boardId);
 
     res.json(updated);
   }
@@ -377,10 +951,11 @@ app.patch(
 app.delete(
   "/api/boards/:board_id/comments/:comment_id",
   requireAuth(["owner", "editor", "commenter"]),
-  (req, res) => {
-    const auth = (req as Request & { auth: AuthPayload }).auth;
+  async (req, res) => {
+    const auth = (req as AuthedBoardRequest).auth;
+    const boardId = String(req.params.board_id);
     const commentId = String(req.params.comment_id);
-    const room = getOrCreateRoom(String(req.params.board_id));
+    const room = await getOrCreateRoom(boardId);
     const yComments = room.doc.getMap<Record<string, unknown>>("comments");
     const existing = yComments.get(commentId);
 
@@ -399,6 +974,7 @@ app.delete(
     room.doc.transact(() => {
       yComments.delete(commentId);
     }, "comment-api");
+    await flushBoardSave(boardId);
 
     res.json({ deleted: true, id: commentId });
   }
@@ -408,21 +984,21 @@ app.delete(
 app.get(
   "/api/boards/:board_id/versions",
   requireAuth(["owner", "editor", "commenter", "viewer"]),
-  (req, res) => {
+  async (req, res) => {
     const boardId = String(req.params.board_id);
-    const list = (boardVersions.get(boardId) || []).map(toVersionMeta);
-    res.json({ versions: list });
+    const versions = await listVersions(boardId);
+    res.json({ versions });
   }
 );
 
 app.post(
   "/api/boards/:board_id/versions",
   requireAuth(["owner", "editor"]),
-  (req, res) => {
+  async (req, res) => {
     const boardId = String(req.params.board_id);
-    const room = getOrCreateRoom(boardId);
+    const room = await getOrCreateRoom(boardId);
     const label = String(req.body?.label || `Checkpoint (${new Date().toLocaleTimeString()})`);
-    const snap = createSnapshot(boardId, room.doc, label);
+    const snap = await createSnapshot(boardId, room.doc, label);
     res.status(201).json(toVersionMeta(snap));
   }
 );
@@ -430,19 +1006,18 @@ app.post(
 app.post(
   "/api/boards/:board_id/versions/:version_id/restore",
   requireAuth(["owner", "editor"]),
-  (req, res) => {
+  async (req, res) => {
     const boardId = String(req.params.board_id);
     const versionId = String(req.params.version_id);
-    const list = boardVersions.get(boardId) || [];
-    const target = list.find((v) => v.id === versionId);
+    const target = await getVersionById(boardId, versionId);
 
     if (!target) {
       res.status(404).json({ error: "Version not found" });
       return;
     }
 
-    const room = getOrCreateRoom(boardId);
-    createSnapshot(boardId, room.doc, "Before restore");
+    const room = await getOrCreateRoom(boardId);
+    await createSnapshot(boardId, room.doc, "Before restore");
 
     const restoredDoc = new Y.Doc();
     Y.applyUpdate(restoredDoc, target.update);
@@ -454,12 +1029,17 @@ app.post(
       yObj.clear();
       yCom.clear();
       yMeta.clear();
-      restoredDoc.getMap<Record<string, unknown>>("objects").forEach((val, key) => yObj.set(key, val));
-      restoredDoc.getMap<Record<string, unknown>>("comments").forEach((val, key) => yCom.set(key, val));
+      restoredDoc
+        .getMap<Record<string, unknown>>("objects")
+        .forEach((val, key) => yObj.set(key, val));
+      restoredDoc
+        .getMap<Record<string, unknown>>("comments")
+        .forEach((val, key) => yCom.set(key, val));
       restoredDoc.getMap<unknown>("meta").forEach((val, key) => yMeta.set(key, val));
     }, "restore-version");
 
     restoredDoc.destroy();
+    await flushBoardSave(boardId);
     res.json({ restored: true, versionId });
   }
 );
@@ -467,21 +1047,20 @@ app.post(
 app.delete(
   "/api/boards/:board_id/versions/:version_id",
   requireAuth(["owner", "editor"]),
-  (req, res) => {
+  async (req, res) => {
     const boardId = String(req.params.board_id);
     const versionId = String(req.params.version_id);
-    const next = (boardVersions.get(boardId) || []).filter((v) => v.id !== versionId);
-    boardVersions.set(boardId, next);
-    res.json({ deleted: true, versionId, remaining: next.length });
+    const remaining = await deleteVersion(boardId, versionId);
+    res.json({ deleted: true, versionId, remaining });
   }
 );
 
 app.delete(
   "/api/boards/:board_id/versions",
   requireAuth(["owner", "editor"]),
-  (req, res) => {
+  async (req, res) => {
     const boardId = String(req.params.board_id);
-    boardVersions.set(boardId, []);
+    await clearVersions(boardId);
     boardUpdateCounts.set(boardId, 0);
     res.json({ cleared: true });
   }
@@ -538,7 +1117,7 @@ app.post(
 
       setTimeout(async () => {
         try {
-          const room = getOrCreateRoom(boardId);
+          const room = await getOrCreateRoom(boardId);
           const yObjects = room.doc.getMap<Record<string, unknown>>("objects");
           const yComments = room.doc.getMap<Record<string, unknown>>("comments");
           const currentObjects = Array.from(yObjects.values()) as unknown as BoardObject[];
@@ -559,7 +1138,7 @@ app.post(
             return;
           }
 
-          createSnapshot(boardId, room.doc, `Before AI: ${task}`);
+          await createSnapshot(boardId, room.doc, `Before AI: ${task}`);
 
           room.doc.transact(() => {
             for (const delId of result.deleteIds) {
@@ -569,6 +1148,7 @@ app.post(
               yObjects.set(obj.id, obj as unknown as Record<string, unknown>);
             }
           }, "ai-facilitator");
+          await flushBoardSave(boardId);
 
           job.status = "done";
           job.progress = 100;
@@ -598,6 +1178,21 @@ app.get(
   }
 );
 
+// Express 5 JSON error handler
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (
+    err instanceof SyntaxError &&
+    typeof (err as { status?: number }).status === "number" &&
+    (err as { status?: number }).status === 400
+  ) {
+    res.status(400).json({ error: "Invalid JSON body" });
+    return;
+  }
+  console.error("[server] Unhandled error:", err);
+  if (res.headersSent) return;
+  res.status(500).json({ error: "Internal server error" });
+});
+
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: "/ws" });
 const aliveClients = new WeakMap<WebSocket, boolean>();
@@ -625,30 +1220,25 @@ wss.on("connection", (ws, req) => {
     return;
   }
 
-  let auth: AuthPayload;
-  try {
-    auth = jwt.verify(token, JWT_SECRET) as AuthPayload;
-    if (auth.boardId !== boardId) throw new Error("Board mismatch");
-  } catch {
-    ws.close(1008, "Unauthorized");
-    return;
-  }
+  let activeAuth: RequestAuth | null = null;
+  let room: BoardRoom | null = null;
+  let closed = false;
+  const pendingMessages: Array<{ data: Buffer; isBinary: boolean }> = [];
 
   aliveClients.set(ws, true);
   ws.on("pong", () => {
     aliveClients.set(ws, true);
   });
 
-  const room = getOrCreateRoom(boardId);
-  room.clients.add(ws);
-
-  const initialState = Y.encodeStateAsUpdate(room.doc);
-  ws.send(Buffer.from(initialState));
-
-  ws.on("message", (data: Buffer, isBinary: boolean) => {
+  const handleMessage = (
+    activeRoom: BoardRoom,
+    auth: RequestAuth,
+    buf: Buffer,
+    isBinary: boolean
+  ) => {
     if (!isBinary) {
-      const msg = data.toString();
-      for (const client of room.clients) {
+      const msg = buf.toString();
+      for (const client of activeRoom.clients) {
         if (client !== ws && client.readyState === WebSocket.OPEN) {
           client.send(msg);
         }
@@ -659,22 +1249,96 @@ wss.on("connection", (ws, req) => {
     // Only owner and editor can mutate binary Yjs CRDT state directly;
     // commenters mutate comments via REST (/api/boards/:board_id/comments)
     if (auth.role !== "owner" && auth.role !== "editor") return;
-    Y.applyUpdate(room.doc, new Uint8Array(data), ws);
+    Y.applyUpdate(activeRoom.doc, new Uint8Array(buf), ws);
+  };
+
+  ws.on("message", (data: RawData, isBinary: boolean) => {
+    const buf = toBuffer(data);
+    if (!room || !activeAuth) {
+      pendingMessages.push({ data: buf, isBinary });
+      return;
+    }
+    handleMessage(room, activeAuth, buf, isBinary);
   });
 
   ws.on("close", () => {
-    room.clients.delete(ws);
+    closed = true;
+    room?.clients.delete(ws);
   });
+
+  void resolveBoardAuth(token, boardId)
+    .then(async (resolved) => {
+      if (closed || ws.readyState !== WebSocket.OPEN) return;
+      if (!resolved.ok) {
+        ws.close(1008, resolved.error);
+        return;
+      }
+
+      const loadedRoom = await getOrCreateRoom(boardId);
+      if (closed || ws.readyState !== WebSocket.OPEN) return;
+
+      activeAuth = resolved.auth;
+      room = loadedRoom;
+      loadedRoom.clientMeta.set(ws, {
+        userId: resolved.auth.userId,
+        role: resolved.auth.role,
+        shareId: resolved.auth.shareId,
+      });
+      loadedRoom.clients.add(ws);
+
+      const initialState = Y.encodeStateAsUpdate(loadedRoom.doc);
+      ws.send(Buffer.from(initialState));
+
+      while (pendingMessages.length > 0) {
+        const queued = pendingMessages.shift()!;
+        handleMessage(loadedRoom, resolved.auth, queued.data, queued.isBinary);
+      }
+    })
+    .catch((err) => {
+      console.error(`[ws] failed to load board ${boardId}:`, err);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.close(1011, "Failed to load board");
+      }
+    });
 });
 
-server.listen(PORT, () => {
-  console.log(
-    `Mirro server running on http://localhost:${PORT} (eval hooks: ${ENABLE_EVAL_HOOKS}, llm: ${LLM_ENABLED})`
-  );
-  if (JWT_SECRET === "dev-secret") {
-    console.warn("WARNING: Using default JWT_SECRET. Set a strong JWT_SECRET in production.");
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[server] Received ${signal}, flushing pending board saves...`);
+  clearInterval(heartbeat);
+  await flushAllPendingSaves().catch((err) => {
+    console.error("[db] flush error during shutdown:", err);
+  });
+  for (const ws of wss.clients) {
+    ws.close(1001, "Server shutting down");
   }
-  if (!ENABLE_EVAL_HOOKS) {
-    console.warn("NOTE: ENABLE_EVAL_HOOKS is false — POST /api/eval/session is disabled.");
-  }
+  wss.close();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await closeDb().catch((err) => console.error("[db] close error:", err));
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+
+async function startServer(): Promise<void> {
+  const mode = await initDb();
+  server.listen(PORT, () => {
+    console.log(
+      `Mirro server running on http://localhost:${PORT} (storage: ${mode}, eval hooks: ${ENABLE_EVAL_HOOKS}, llm: ${LLM_ENABLED})`
+    );
+    if (JWT_SECRET === "dev-secret") {
+      console.warn("WARNING: Using default JWT_SECRET. Set a strong JWT_SECRET in production.");
+    }
+    if (!ENABLE_EVAL_HOOKS) {
+      console.warn("NOTE: ENABLE_EVAL_HOOKS is false — POST /api/eval/session is disabled.");
+    }
+  });
+}
+
+startServer().catch((err) => {
+  console.error("[server] Fatal startup error:", err);
+  process.exit(1);
 });
