@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   Bold,
   Italic,
@@ -139,6 +140,16 @@ export default function StudioRibbon({
   onDuplicate,
   onDelete,
 }: StudioRibbonProps) {
+  const singleObj = selectedObjs.length === 1 ? selectedObjs[0] : null;
+  const singleFontSize = singleObj && singleObj.type !== "stroke" && singleObj.type !== "connector"
+    ? resolveFontSize(singleObj)
+    : 14;
+  const [fontSizeDraft, setFontSizeDraft] = useState(String(singleFontSize));
+
+  useEffect(() => {
+    setFontSizeDraft(String(singleFontSize));
+  }, [singleObj?.id, singleFontSize]);
+
   const barCls = darkMode
     ? "bg-slate-900 border-slate-800 text-slate-100"
     : "bg-white border-slate-200 text-slate-700";
@@ -158,12 +169,25 @@ export default function StudioRibbon({
   const hasStrokeSelected = selectedObjs.some((o) => o.type === "stroke");
   const isDrawingTool = activeTool === "pen" || activeTool === "highlighter";
 
+  const commitFontSizeDraft = () => {
+    const parsed = Number(fontSizeDraft);
+    if (!Number.isFinite(parsed)) {
+      setFontSizeDraft(String(singleFontSize));
+      return;
+    }
+    const clamped = Math.min(72, Math.max(10, Math.round(parsed)));
+    setFontSizeDraft(String(clamped));
+    onPatchSelected({ fontSizePx: clamped });
+  };
+
   const renderInkControls = (primaryStroke?: BoardObject) => {
     const activeInkColor = primaryStroke
       ? primaryStroke.strokeColor || (primaryStroke.isHighlighter ? "#FACC15" : "#0F172A")
       : activeTool === "highlighter"
       ? "#FACC15"
       : penColor;
+
+    const currentStrokeWidth = primaryStroke ? resolveStrokeWidth(primaryStroke) : 3;
 
     return (
       <div className="flex items-center gap-1 shrink-0">
@@ -173,12 +197,16 @@ export default function StudioRibbon({
             key={hex}
             type="button"
             onClick={() => {
-              if (activeTool === "pen") onChangePenColor?.(hex);
-              if (hasStrokeSelected) onPatchSelected({ strokeColor: hex });
+              if (activeTool === "pen" || activeTool === "highlighter") {
+                onChangePenColor?.(hex);
+              }
+              if (hasStrokeSelected) {
+                onPatchSelected({ strokeColor: hex });
+              }
             }}
             style={{ backgroundColor: hex }}
             className={`w-4 h-4 rounded-full border transition ${
-              activeInkColor.toUpperCase() === hex
+              activeInkColor.toUpperCase() === hex.toUpperCase()
                 ? "ring-2 ring-indigo-500 ring-offset-1 scale-110 border-white"
                 : "border-slate-400/50 hover:scale-105"
             }`}
@@ -193,7 +221,7 @@ export default function StudioRibbon({
                 type="button"
                 onClick={() => onPatchSelected({ strokeWidth: w })}
                 className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
-                  (primaryStroke?.strokeWidth || 3) === w
+                  currentStrokeWidth === w
                     ? "bg-indigo-600 text-white border-indigo-600"
                     : darkMode
                     ? "border-slate-700 hover:bg-slate-800"
@@ -224,11 +252,11 @@ export default function StudioRibbon({
               <div className={divCls} />
             </>
           )}
-          <button onClick={onToggleGrid} className={btnCls(snapToGrid)} title="Toggle 20px snap grid">
+          <button type="button" onClick={onToggleGrid} className={btnCls(snapToGrid)} title="Toggle 20px snap grid">
             <Grid size={14} className="mr-1" />
             <span className="font-medium">{snapToGrid ? "Grid Snap: On" : "Grid Snap: Off"}</span>
           </button>
-          <button onClick={onZoomToFit} className={btnCls(false)} title="Zoom to fit (0)">
+          <button type="button" onClick={onZoomToFit} className={btnCls(false)} title="Zoom to fit (0)">
             <Maximize2 size={14} className="mr-1" />
             <span className="font-medium">Fit Board</span>
           </button>
@@ -271,16 +299,17 @@ export default function StudioRibbon({
           />
         </label>
         <div className={divCls} />
-        <button onClick={() => onShiftLayer("front")} className={btnCls(false)} title="Bring to Front">
+        <button type="button" onClick={() => onShiftLayer("front")} className={btnCls(false)} title="Bring to Front">
           <ArrowUp size={14} />
         </button>
-        <button onClick={() => onShiftLayer("back")} className={btnCls(false)} title="Send to Back">
+        <button type="button" onClick={() => onShiftLayer("back")} className={btnCls(false)} title="Send to Back">
           <ArrowDown size={14} />
         </button>
-        <button onClick={onDuplicate} className={btnCls(false)} title="Duplicate (Ctrl+D)">
+        <button type="button" onClick={onDuplicate} className={btnCls(false)} title="Duplicate (Ctrl+D)">
           <Copy size={14} />
         </button>
         <button
+          type="button"
           onClick={onDelete}
           className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-500 text-[11px] font-semibold shrink-0"
         >
@@ -334,6 +363,7 @@ export default function StudioRibbon({
         </select>
         <div className={divCls} />
         <button
+          type="button"
           onClick={onDelete}
           className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-500 text-[11px] font-semibold shrink-0"
         >
@@ -358,13 +388,14 @@ export default function StudioRibbon({
         <div className={divCls} />
         <span className="text-[10px] uppercase tracking-wider opacity-50 mr-0.5 shrink-0">Align</span>
         {(["left", "centerX", "right", "top", "centerY", "bottom"] as AlignMode[]).map((m) => (
-          <button key={m} onClick={() => onAlign(m)} className={btnCls(false)} title={`Align ${m}`}>
+          <button key={m} type="button" onClick={() => onAlign(m)} className={btnCls(false)} title={`Align ${m}`}>
             <AlignIcon kind={m} />
           </button>
         ))}
         <div className={divCls} />
         <span className="text-[10px] uppercase tracking-wider opacity-50 mr-0.5 shrink-0">Distribute</span>
         <button
+          type="button"
           onClick={() => onAlign("distH")}
           disabled={!canDist}
           className={`${btnCls(false)} disabled:opacity-30`}
@@ -373,6 +404,7 @@ export default function StudioRibbon({
           <AlignIcon kind="distH" />
         </button>
         <button
+          type="button"
           onClick={() => onAlign("distV")}
           disabled={!canDist}
           className={`${btnCls(false)} disabled:opacity-30`}
@@ -385,6 +417,7 @@ export default function StudioRibbon({
           {SWATCHES.slice(0, 6).map((hex) => (
             <button
               key={hex}
+              type="button"
               onClick={() => onPatchSelected({ color: hex })}
               style={{ backgroundColor: hex }}
               className="w-4 h-4 rounded-full border border-slate-400/50 hover:scale-110 transition"
@@ -393,16 +426,17 @@ export default function StudioRibbon({
           ))}
         </div>
         <div className={divCls} />
-        <button onClick={() => onShiftLayer("front")} className={btnCls(false)} title="Bring to Front">
+        <button type="button" onClick={() => onShiftLayer("front")} className={btnCls(false)} title="Bring to Front">
           <ArrowUp size={14} />
         </button>
-        <button onClick={() => onShiftLayer("back")} className={btnCls(false)} title="Send to Back">
+        <button type="button" onClick={() => onShiftLayer("back")} className={btnCls(false)} title="Send to Back">
           <ArrowDown size={14} />
         </button>
-        <button onClick={onDuplicate} className={btnCls(false)} title="Duplicate (Ctrl+D)">
+        <button type="button" onClick={onDuplicate} className={btnCls(false)} title="Duplicate (Ctrl+D)">
           <Copy size={14} />
         </button>
         <button
+          type="button"
           onClick={() => onPatchSelected({ locked: !allLocked })}
           className={btnCls(allLocked)}
           title={allLocked ? "Unlock all" : "Lock all"}
@@ -410,6 +444,7 @@ export default function StudioRibbon({
           {allLocked ? <Lock size={14} /> : <Unlock size={14} />}
         </button>
         <button
+          type="button"
           onClick={onDelete}
           className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/15 shrink-0"
           title="Delete selected (Del)"
@@ -451,6 +486,7 @@ export default function StudioRibbon({
       {/* Numeric Font Size (10–72px) */}
       <div className={`flex items-center border rounded-md h-7 shrink-0 ${inputCls}`}>
         <button
+          type="button"
           onClick={() => onPatchSelected({ fontSizePx: Math.max(10, fontSizePx - 2) })}
           className="px-1.5 h-full hover:bg-indigo-500/15 rounded-l-md"
           title="Decrease font size"
@@ -461,14 +497,19 @@ export default function StudioRibbon({
           type="number"
           min={10}
           max={72}
-          value={fontSizePx}
-          onChange={(e) => {
-            const v = Number(e.target.value);
-            if (Number.isFinite(v)) onPatchSelected({ fontSizePx: Math.min(72, Math.max(10, v)) });
+          value={fontSizeDraft}
+          onChange={(e) => setFontSizeDraft(e.target.value)}
+          onBlur={commitFontSizeDraft}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitFontSizeDraft();
+            }
           }}
           className="w-9 text-center bg-transparent text-[11px] font-semibold outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
         />
         <button
+          type="button"
           onClick={() => onPatchSelected({ fontSizePx: Math.min(72, fontSizePx + 2) })}
           className="px-1.5 h-full hover:bg-indigo-500/15 rounded-r-md"
           title="Increase font size"
@@ -480,16 +521,16 @@ export default function StudioRibbon({
       <div className={divCls} />
 
       {/* B / I / U / S */}
-      <button onClick={() => onPatchSelected({ bold: !obj.bold })} className={btnCls(obj.bold)} title="Bold">
+      <button type="button" onClick={() => onPatchSelected({ bold: !obj.bold })} className={btnCls(obj.bold)} title="Bold">
         <Bold size={13} />
       </button>
-      <button onClick={() => onPatchSelected({ italic: !obj.italic })} className={btnCls(obj.italic)} title="Italic">
+      <button type="button" onClick={() => onPatchSelected({ italic: !obj.italic })} className={btnCls(obj.italic)} title="Italic">
         <Italic size={13} />
       </button>
-      <button onClick={() => onPatchSelected({ underline: !obj.underline })} className={btnCls(obj.underline)} title="Underline">
+      <button type="button" onClick={() => onPatchSelected({ underline: !obj.underline })} className={btnCls(obj.underline)} title="Underline">
         <Underline size={13} />
       </button>
-      <button onClick={() => onPatchSelected({ strikethrough: !obj.strikethrough })} className={btnCls(obj.strikethrough)} title="Strikethrough">
+      <button type="button" onClick={() => onPatchSelected({ strikethrough: !obj.strikethrough })} className={btnCls(obj.strikethrough)} title="Strikethrough">
         <Strikethrough size={13} />
       </button>
 
@@ -511,17 +552,18 @@ export default function StudioRibbon({
       <div className={divCls} />
 
       {/* Alignment */}
-      <button onClick={() => onPatchSelected({ align: "left" })} className={btnCls(obj.align === "left")} title="Align Left">
+      <button type="button" onClick={() => onPatchSelected({ align: "left" })} className={btnCls(obj.align === "left")} title="Align Left">
         <AlignLeft size={13} />
       </button>
       <button
+        type="button"
         onClick={() => onPatchSelected({ align: "center" })}
         className={btnCls(!obj.align || obj.align === "center")}
         title="Align Center"
       >
         <AlignCenter size={13} />
       </button>
-      <button onClick={() => onPatchSelected({ align: "right" })} className={btnCls(obj.align === "right")} title="Align Right">
+      <button type="button" onClick={() => onPatchSelected({ align: "right" })} className={btnCls(obj.align === "right")} title="Align Right">
         <AlignRight size={13} />
       </button>
 
@@ -549,6 +591,7 @@ export default function StudioRibbon({
         {SWATCHES.slice(0, 5).map((hex) => (
           <button
             key={hex}
+            type="button"
             onClick={() => onPatchSelected({ color: hex })}
             style={{ backgroundColor: hex }}
             className={`w-4 h-4 rounded-full border border-slate-400/50 transition hover:scale-110 ${
@@ -559,6 +602,7 @@ export default function StudioRibbon({
         ))}
         {obj.type === "text" && (
           <button
+            type="button"
             onClick={() => onPatchSelected({ color: "transparent" })}
             className="px-1.5 py-0.5 text-[10px] rounded border border-slate-400/40 hover:border-indigo-500"
             title="Transparent fill"
@@ -636,6 +680,7 @@ export default function StudioRibbon({
         {TEXT_SWATCHES.slice(0, 3).map((tc) => (
           <button
             key={tc}
+            type="button"
             onClick={() => onPatchSelected({ textColor: tc })}
             style={{ backgroundColor: tc }}
             className="w-3 h-3 rounded-sm border border-slate-400/50 hover:scale-125 transition"
@@ -645,19 +690,20 @@ export default function StudioRibbon({
       </div>
 
       {/* Order / Lock / Hide / Duplicate / Delete */}
-      <button onClick={() => onShiftLayer("front")} className={btnCls(false)} title="Bring to Front">
+      <button type="button" onClick={() => onShiftLayer("front")} className={btnCls(false)} title="Bring to Front">
         <ArrowUp size={13} />
       </button>
-      <button onClick={() => onShiftLayer("back")} className={btnCls(false)} title="Send to Back">
+      <button type="button" onClick={() => onShiftLayer("back")} className={btnCls(false)} title="Send to Back">
         <ArrowDown size={13} />
       </button>
-      <button onClick={onDuplicate} className={btnCls(false)} title="Duplicate (Ctrl+D)">
+      <button type="button" onClick={onDuplicate} className={btnCls(false)} title="Duplicate (Ctrl+D)">
         <Copy size={13} />
       </button>
-      <button onClick={() => onPatchSelected({ hidden: true })} className={btnCls(false)} title="Hide (restore from Layers)">
+      <button type="button" onClick={() => onPatchSelected({ hidden: true })} className={btnCls(false)} title="Hide (restore from Layers)">
         <EyeOff size={13} />
       </button>
       <button
+        type="button"
         onClick={() => onPatchSelected({ locked: !obj.locked })}
         className={btnCls(obj.locked)}
         title={obj.locked ? "Unlock" : "Lock"}
@@ -665,6 +711,7 @@ export default function StudioRibbon({
         {obj.locked ? <Lock size={13} /> : <Unlock size={13} />}
       </button>
       <button
+        type="button"
         onClick={onDelete}
         disabled={obj.locked}
         className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/15 disabled:opacity-30 shrink-0"

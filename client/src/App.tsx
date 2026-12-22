@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import * as Y from "yjs";
 import { IndexeddbPersistence } from "y-indexeddb";
 import {
@@ -101,6 +101,10 @@ interface DragState {
 }
 
 const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
+const HIGHLIGHTER_COLOR = "#FACC15";
+const HIGHLIGHTER_WIDTH = 18;
+const HIGHLIGHTER_OPACITY = 0.35;
+const PEN_WIDTH = 3;
 
 export default function App() {
   const [boardId, setBoardId] = useState("");
@@ -671,6 +675,51 @@ export default function App() {
         yMeta.set("title", nextTitle);
       });
     }
+  };
+
+  // Freehand stroke helpers (pen vs highlighter defaults)
+  const startFreehandStroke = (pt: Point2D, activeTool: "pen" | "highlighter") => {
+    const isHighlighter = activeTool === "highlighter";
+    setDraftStroke({
+      points: [pt],
+      isHighlighter,
+      color: isHighlighter ? HIGHLIGHTER_COLOR : penColor,
+      width: isHighlighter ? HIGHLIGHTER_WIDTH : PEN_WIDTH,
+    });
+  };
+
+  const commitDraftStroke = () => {
+    if (!draftStroke || !canEdit || !docRef.current) {
+      setDraftStroke(null);
+      return;
+    }
+    const pts = draftStroke.points;
+    if (pts.length >= 1) {
+      const xs = pts.map((p) => p.x);
+      const ys = pts.map((p) => p.y);
+      const minX = Math.min(...xs);
+      const minY = Math.min(...ys);
+      const maxZ = objects.reduce((m, o) => Math.max(m, o.zIndex || 0), 1);
+      const id = crypto.randomUUID();
+      const strokeObj: BoardObject = {
+        id,
+        type: "stroke",
+        x: minX,
+        y: minY,
+        w: Math.max(4, Math.max(...xs) - minX),
+        h: Math.max(4, Math.max(...ys) - minY),
+        text: "Stroke",
+        color: "transparent",
+        strokeColor: draftStroke.color,
+        strokeWidth: draftStroke.width,
+        opacity: draftStroke.isHighlighter ? HIGHLIGHTER_OPACITY : 1,
+        isHighlighter: draftStroke.isHighlighter,
+        points: pts,
+        zIndex: maxZ + 1,
+      };
+      docRef.current.transact(() => docRef.current?.getMap<BoardObject>("objects").set(id, strokeObj));
+    }
+    setDraftStroke(null);
   };
 
   // Comment mutations
@@ -1354,7 +1403,7 @@ export default function App() {
   };
 
   // Canvas pointer interactions
-  const handleCanvasMouseDown = (e: React.MouseEvent) => {
+  const handleCanvasMouseDown = (e: ReactMouseEvent) => {
     setContextMenu(null);
     setExportOpen(false);
     setNotifOpen(false);
@@ -1378,14 +1427,7 @@ export default function App() {
     setArrowStartId(null);
 
     if ((tool === "pen" || tool === "highlighter") && canEdit) {
-      const startPt = toWorld(e.clientX, e.clientY);
-      const isHighlighter = tool === "highlighter";
-      setDraftStroke({
-        points: [startPt],
-        isHighlighter,
-        color: isHighlighter ? "#FACC15" : penColor,
-        width: isHighlighter ? 18 : 3,
-      });
+      startFreehandStroke(toWorld(e.clientX, e.clientY), tool);
       return;
     }
 
@@ -1417,7 +1459,7 @@ export default function App() {
     };
   };
 
-  const handleNodeMouseDown = (e: React.MouseEvent, obj: BoardObject) => {
+  const handleNodeMouseDown = (e: ReactMouseEvent, obj: BoardObject) => {
     if (e.button === 2) return;
     if (tool === "hand" || spaceHeld || e.button === 1) {
       e.stopPropagation();
@@ -1487,7 +1529,7 @@ export default function App() {
     };
   };
 
-  const handleMouseMove = (e: React.MouseEvent) => {
+  const handleMouseMove = (e: ReactMouseEvent) => {
     const now = Date.now();
     if (wsRef.current?.readyState === WebSocket.OPEN && now - lastCursorSentRef.current > 40) {
       lastCursorSentRef.current = now;
@@ -1641,35 +1683,9 @@ export default function App() {
     }
   };
 
-  const handleMouseUp = (e: React.MouseEvent) => {
-    if (draftStroke && canEdit && docRef.current) {
-      const pts = draftStroke.points;
-      if (pts.length >= 1) {
-        const xs = pts.map((p) => p.x);
-        const ys = pts.map((p) => p.y);
-        const minX = Math.min(...xs);
-        const minY = Math.min(...ys);
-        const maxZ = objects.reduce((m, o) => Math.max(m, o.zIndex || 0), 1);
-        const id = crypto.randomUUID();
-        const strokeObj: BoardObject = {
-          id,
-          type: "stroke",
-          x: minX,
-          y: minY,
-          w: Math.max(4, Math.max(...xs) - minX),
-          h: Math.max(4, Math.max(...ys) - minY),
-          text: "Stroke",
-          color: "transparent",
-          strokeColor: draftStroke.color,
-          strokeWidth: draftStroke.width,
-          opacity: draftStroke.isHighlighter ? 0.35 : 1,
-          isHighlighter: draftStroke.isHighlighter,
-          points: pts,
-          zIndex: maxZ + 1,
-        };
-        docRef.current.transact(() => docRef.current?.getMap<BoardObject>("objects").set(id, strokeObj));
-      }
-      setDraftStroke(null);
+  const handleMouseUp = (e: ReactMouseEvent) => {
+    if (draftStroke) {
+      commitDraftStroke();
       return;
     }
 
@@ -1706,7 +1722,7 @@ export default function App() {
     }
   };
 
-  const openContextMenu = (e: React.MouseEvent, targetId: string | null) => {
+  const openContextMenu = (e: ReactMouseEvent, targetId: string | null) => {
     e.preventDefault();
     e.stopPropagation();
     if (targetId && !selectedIds.includes(targetId)) setSelectedIds([targetId]);
@@ -1877,7 +1893,7 @@ export default function App() {
 
       const k = e.key.toLowerCase();
       if (k === "v") setTool("select");
-      else if (k === "h") setTool("hand");
+      else if (k === "h") setTool(s.canEdit && e.shiftKey ? "highlighter" : "hand");
       else if (k === "a" && s.canEdit) setTool("arrow");
       else if (k === "c" && s.canComment) setTool("comment");
       else if (k === "p" && s.canEdit) setTool("pen");
@@ -2496,7 +2512,7 @@ export default function App() {
           {tool === "pen"
             ? "Freehand Pen active — drag on canvas to sketch (Esc or V to exit)"
             : tool === "highlighter"
-            ? "Highlighter active — drag over notes or diagrams (Esc or V to exit)"
+            ? "Highlighter active — drag over notes or diagrams (Esc, V, or Shift+H to exit)"
             : "Eraser active — drag across strokes or click objects to remove"}
         </div>
       )}
@@ -2973,16 +2989,17 @@ export default function App() {
           {visibleStrokes.map((s) => {
             if (!s.points?.length) return null;
             const isSel = selectedIds.includes(s.id);
+            const opacity = typeof s.opacity === "number" ? s.opacity : s.isHighlighter ? HIGHLIGHTER_OPACITY : 1;
             return (
               <path
                 key={s.id}
                 d={pointsToSvgPath(s.points)}
                 fill="none"
-                stroke={isSel ? "#6366F1" : s.strokeColor || (s.isHighlighter ? "#FACC15" : "#0F172A")}
+                stroke={isSel ? "#6366F1" : s.strokeColor || (s.isHighlighter ? HIGHLIGHTER_COLOR : "#0F172A")}
                 strokeWidth={resolveStrokeWidth(s)}
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                opacity={s.isHighlighter ? 0.35 : typeof s.opacity === "number" ? s.opacity : 1}
+                opacity={opacity}
                 className="pointer-events-auto cursor-pointer"
                 onMouseDown={(e) => {
                   e.stopPropagation();
@@ -3004,7 +3021,7 @@ export default function App() {
               strokeWidth={draftStroke.width}
               strokeLinecap="round"
               strokeLinejoin="round"
-              opacity={draftStroke.isHighlighter ? 0.35 : 1}
+              opacity={draftStroke.isHighlighter ? HIGHLIGHTER_OPACITY : 1}
             />
           )}
 
