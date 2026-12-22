@@ -1,12 +1,17 @@
 export type Role = "owner" | "editor" | "commenter" | "viewer";
-export type Tool = "select" | "hand" | "arrow" | "comment";
-export type ObjectType = "sticky" | "rect" | "ellipse" | "text" | "frame" | "connector";
+export type Tool = "select" | "hand" | "arrow" | "comment" | "pen" | "highlighter" | "eraser";
+export type ObjectType = "sticky" | "rect" | "ellipse" | "text" | "frame" | "connector" | "stroke" | "image";
 export type ShapeKind = "box" | "diamond" | "pill" | "card" | "badge";
 export type FontFamilyKey = "sans" | "serif" | "mono" | "hand";
 export type StrokeStyle = "solid" | "dashed" | "none";
 export type ResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
 export type Side = "top" | "right" | "bottom" | "left";
 export type SidebarTab = "elements" | "text" | "templates" | "layers" | null;
+
+export interface Point2D {
+  x: number;
+  y: number;
+}
 
 export interface BoardObject {
   id: string;
@@ -38,6 +43,12 @@ export interface BoardObject {
   rotation?: number;
   fromId?: string;
   toId?: string;
+  // Step 2 canvas additions
+  points?: Point2D[];
+  isHighlighter?: boolean;
+  imageUrl?: string;
+  groupId?: string;
+  label?: string;
 }
 
 export interface CommentPin {
@@ -105,6 +116,8 @@ export const COLORS: Record<ObjectType, string> = {
   text: "transparent",
   frame: "#F1F5F9",
   connector: "#475569",
+  stroke: "transparent",
+  image: "transparent",
 };
 
 export const SWATCHES = [
@@ -171,14 +184,15 @@ export function resolveRadius(obj: BoardObject): number {
 export function resolveStrokeWidth(obj: BoardObject): number {
   if (obj.strokeStyle === "none") return 0;
   if (typeof obj.strokeWidth === "number") return obj.strokeWidth;
-  if (obj.type === "text") return 0;
+  if (obj.type === "text" || obj.type === "image") return 0;
+  if (obj.type === "stroke") return obj.isHighlighter ? 18 : 3;
   if (obj.type === "frame") return 2;
   return 1.5;
 }
 
 export function resolveStrokeStyle(obj: BoardObject): StrokeStyle {
   if (obj.strokeStyle) return obj.strokeStyle;
-  if (obj.type === "text") return "none";
+  if (obj.type === "text" || obj.type === "image") return "none";
   if (obj.type === "frame") return "dashed";
   return "solid";
 }
@@ -222,6 +236,29 @@ export function getSideAnchor(obj: BoardObject, side: Side) {
   if (side === "bottom") return { x: cx, y: obj.y + obj.h };
   if (side === "left") return { x: obj.x, y: cy };
   return { x: obj.x + obj.w, y: cy };
+}
+
+export function pointsToSvgPath(points: Point2D[]): string {
+  if (!points.length) return "";
+  if (points.length === 1) return `M ${points[0].x} ${points[0].y} L ${points[0].x + 0.1} ${points[0].y}`;
+  let d = `M ${points[0].x} ${points[0].y}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const mx = (points[i].x + points[i + 1].x) / 2;
+    const my = (points[i].y + points[i + 1].y) / 2;
+    d += ` Q ${points[i].x} ${points[i].y} ${mx} ${my}`;
+  }
+  const last = points[points.length - 1];
+  d += ` L ${last.x} ${last.y}`;
+  return d;
+}
+
+export function distanceToSegment(p: Point2D, a: Point2D, b: Point2D): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(p.x - a.x, p.y - a.y);
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
 }
 
 export function computeAlignGuides(
@@ -280,7 +317,7 @@ export function computeAlignGuides(
     guides.push({
       axis: "y",
       pos: matchY.pos,
-      from: Math.min(box.x, matchY.other.x) - 24,
+      from: Math.min(box.x, matchX?.other.x ?? box.x) - 24,
       to: Math.max(box.x + box.w, matchY.other.x + matchY.other.w) + 24,
     });
   }
@@ -359,7 +396,8 @@ function escapeXml(s: string) {
 
 export function buildBoardSvg(objects: BoardObject[], darkMode: boolean) {
   const visible = objects.filter((o) => !o.hidden);
-  const boxes = visible.filter((o) => o.type !== "connector");
+  const boxes = visible.filter((o) => o.type !== "connector" && o.type !== "stroke");
+  const strokes = visible.filter((o) => o.type === "stroke");
   const nodesById = new Map<string, BoardObject>();
   boxes.forEach((o) => nodesById.set(o.id, o));
 
@@ -369,11 +407,14 @@ export function buildBoardSvg(objects: BoardObject[], darkMode: boolean) {
     return (a.zIndex || 0) - (b.zIndex || 0);
   });
 
+  const strokeBounds = strokes.flatMap((s) => s.points || []);
   const pad = 60;
-  const minX = boxes.length ? Math.min(...boxes.map((o) => o.x)) - pad : 0;
-  const minY = boxes.length ? Math.min(...boxes.map((o) => o.y)) - pad : 0;
-  const maxX = boxes.length ? Math.max(...boxes.map((o) => o.x + o.w)) + pad : 800;
-  const maxY = boxes.length ? Math.max(...boxes.map((o) => o.y + o.h)) + pad : 600;
+  const allX = [...boxes.flatMap((o) => [o.x, o.x + o.w]), ...strokeBounds.map((p) => p.x)];
+  const allY = [...boxes.flatMap((o) => [o.y, o.y + o.h]), ...strokeBounds.map((p) => p.y)];
+  const minX = allX.length ? Math.min(...allX) - pad : 0;
+  const minY = allY.length ? Math.min(...allY) - pad : 0;
+  const maxX = allX.length ? Math.max(...allX) + pad : 800;
+  const maxY = allY.length ? Math.max(...allY) + pad : 600;
   const width = Math.max(400, Math.round(maxX - minX));
   const height = Math.max(300, Math.round(maxY - minY));
   const bg = darkMode ? "#020617" : "#F8FAFC";
@@ -397,7 +438,13 @@ export function buildBoardSvg(objects: BoardObject[], darkMode: boolean) {
         const start = getEdgeAnchor(a, b.x + b.w / 2, b.y + b.h / 2);
         const end = getEdgeAnchor(b, a.x + a.w / 2, a.y + a.h / 2);
         const mx = (start.x + end.x) / 2;
+        const my = (start.y + end.y) / 2;
         lines.push(`<path d="M ${start.x} ${start.y} C ${mx} ${start.y}, ${mx} ${end.y}, ${end.x} ${end.y}" fill="none" stroke="${col}" stroke-width="${sw}"${dash} marker-end="url(#arr)" />`);
+        const label = (c.label || c.text || "").trim();
+        if (label) {
+          lines.push(`<rect x="${mx - 36}" y="${my - 10}" width="72" height="20" rx="6" fill="${bg}" stroke="${col}" stroke-width="1" />`);
+          lines.push(`<text x="${mx}" y="${my + 1}" text-anchor="middle" dominant-baseline="middle" font-size="11" font-family="Inter, sans-serif" fill="${defaultConn}">${escapeXml(label)}</text>`);
+        }
       } else {
         lines.push(`<line x1="${c.x}" y1="${c.y + (c.h || 4) / 2}" x2="${c.x + Math.max(12, c.w)}" y2="${c.y + (c.h || 4) / 2}" stroke="${col}" stroke-width="${sw}"${dash} marker-end="url(#arr)" />`);
       }
@@ -416,7 +463,9 @@ export function buildBoardSvg(objects: BoardObject[], darkMode: boolean) {
     const r = Math.min(resolveRadius(o), Math.min(o.w, o.h) / 2);
 
     lines.push(`<g opacity="${op}"${rot}>`);
-    if (o.type === "ellipse") {
+    if (o.type === "image" && o.imageUrl) {
+      lines.push(`<image href="${escapeXml(o.imageUrl)}" x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" preserveAspectRatio="xMidYMid meet" />`);
+    } else if (o.type === "ellipse") {
       lines.push(`<ellipse cx="${cx}" cy="${cy}" rx="${o.w / 2}" ry="${o.h / 2}" fill="${fill}" stroke="${strokeCol}" stroke-width="${strokeW}"${dash} />`);
     } else if (o.shapeKind === "diamond") {
       lines.push(`<polygon points="${cx},${o.y} ${o.x + o.w},${cy} ${cx},${o.y + o.h} ${o.x},${cy}" fill="${fill}" stroke="${strokeCol}" stroke-width="${strokeW}"${dash} />`);
@@ -424,24 +473,35 @@ export function buildBoardSvg(objects: BoardObject[], darkMode: boolean) {
       lines.push(`<rect x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" rx="${r}" fill="${fill}" stroke="${strokeCol}" stroke-width="${strokeW}"${dash} />`);
     }
 
-    const fontSize = resolveFontSize(o);
-    const fontFamily = resolveFontFamilyCss(o);
-    const fontWeight = o.bold ? "700" : "500";
-    const fontStyle = o.italic ? "italic" : "normal";
-    const deco = [o.underline ? "underline" : "", o.strikethrough ? "line-through" : ""].filter(Boolean).join(" ");
-    const textCol = resolveTextColor(o, darkMode);
-    const textLines = (o.text || "").split("\n");
-    const startY = o.type === "frame" ? o.y + 22 : cy - ((textLines.length - 1) * (fontSize + 5)) / 2;
-    const align = o.type === "frame" ? "left" : o.align || "center";
-    const xPos = align === "left" ? o.x + 14 : align === "right" ? o.x + o.w - 14 : cx;
-    const anchor = align === "left" ? "start" : align === "right" ? "end" : "middle";
+    if (o.type !== "image") {
+      const fontSize = resolveFontSize(o);
+      const fontFamily = resolveFontFamilyCss(o);
+      const fontWeight = o.bold ? "700" : "500";
+      const fontStyle = o.italic ? "italic" : "normal";
+      const deco = [o.underline ? "underline" : "", o.strikethrough ? "line-through" : ""].filter(Boolean).join(" ");
+      const textCol = resolveTextColor(o, darkMode);
+      const textLines = (o.text || "").split("\n");
+      const startY = o.type === "frame" ? o.y + 22 : cy - ((textLines.length - 1) * (fontSize + 5)) / 2;
+      const align = o.type === "frame" ? "left" : o.align || "center";
+      const xPos = align === "left" ? o.x + 14 : align === "right" ? o.x + o.w - 14 : cx;
+      const anchor = align === "left" ? "start" : align === "right" ? "end" : "middle";
 
-    textLines.forEach((line, idx) => {
-      lines.push(
-        `<text x="${xPos}" y="${startY + idx * (fontSize + 5)}" text-anchor="${anchor}" dominant-baseline="middle" font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontWeight}" font-style="${fontStyle}"${deco ? ` text-decoration="${deco}"` : ""} fill="${textCol}">${escapeXml(line)}</text>`
-      );
-    });
+      textLines.forEach((line, idx) => {
+        lines.push(
+          `<text x="${xPos}" y="${startY + idx * (fontSize + 5)}" text-anchor="${anchor}" dominant-baseline="middle" font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontWeight}" font-style="${fontStyle}"${deco ? ` text-decoration="${deco}"` : ""} fill="${textCol}">${escapeXml(line)}</text>`
+        );
+      });
+    }
     lines.push(`</g>`);
+  });
+
+  strokes.forEach((s) => {
+    if (!s.points?.length) return;
+    const d = pointsToSvgPath(s.points);
+    const col = s.strokeColor || (s.isHighlighter ? "#FACC15" : defaultConn);
+    const sw = resolveStrokeWidth(s);
+    const op = s.isHighlighter ? 0.35 : (typeof s.opacity === "number" ? s.opacity : 1);
+    lines.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" opacity="${op}" />`);
   });
 
   lines.push(`</svg>`);

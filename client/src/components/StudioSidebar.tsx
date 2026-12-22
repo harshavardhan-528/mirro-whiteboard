@@ -1,8 +1,12 @@
+import { useRef } from "react";
 import {
   MousePointer2,
   Hand,
   MoveRight,
   MessageSquare,
+  Pencil,
+  Highlighter,
+  Eraser,
   Shapes,
   Type,
   LayoutTemplate,
@@ -17,6 +21,7 @@ import {
   Trash2,
   ArrowUp,
   ArrowDown,
+  ImagePlus,
 } from "lucide-react";
 import { type BoardObject, COLORS, type Role, type SidebarTab, type Tool } from "../types";
 
@@ -43,6 +48,7 @@ interface StudioSidebarProps {
 }
 
 const STICKY_COLORS = ["#FEF08A", "#FBCFE8", "#BFDBFE", "#BBF7D0", "#DDD6FE", "#FED7AA"];
+const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
 
 export default function StudioSidebar({
   darkMode,
@@ -65,6 +71,8 @@ export default function StudioSidebar({
   onUndo,
   onRedo,
 }: StudioSidebarProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const railCls = darkMode
     ? "bg-slate-900 border-slate-800 text-slate-300"
     : "bg-white border-slate-200 text-slate-600";
@@ -91,8 +99,40 @@ export default function StudioSidebar({
     .filter((o) => o.type !== "connector")
     .sort((a, b) => (b.zIndex || 0) - (a.zIndex || 0));
 
+  const handleImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !canEdit) return;
+    if (file.size > MAX_IMAGE_BYTES) {
+      alert("Image is larger than 1.5 MB. Please choose a smaller image for real-time sync.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== "string") return;
+      onInsertObject({
+        type: "image",
+        w: 320,
+        h: 200,
+        text: file.name,
+        imageUrl: reader.result,
+        color: "transparent",
+        strokeStyle: "none",
+      });
+    };
+    reader.readAsDataURL(file);
+  };
+
   return (
     <div onMouseDown={(e) => e.stopPropagation()} className="fixed left-0 top-[92px] bottom-0 z-30 flex">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={handleImageFile}
+      />
+
       {/* Slim Vertical Tool & Studio Rail */}
       <div className={`w-14 border-r flex flex-col items-center py-2.5 gap-1 ${railCls}`}>
         <button title="Select & Marquee (V)" onClick={() => onSetTool("select")} className={iconBtn(tool === "select")}>
@@ -120,6 +160,33 @@ export default function StudioSidebar({
         >
           <MessageSquare size={16} />
           <span>Note</span>
+        </button>
+        <button
+          title={canEdit ? "Freehand Pen (P)" : `Pen (disabled for ${role})`}
+          disabled={!canEdit}
+          onClick={() => onSetTool("pen")}
+          className={iconBtn(tool === "pen", !canEdit)}
+        >
+          <Pencil size={16} />
+          <span>Pen</span>
+        </button>
+        <button
+          title={canEdit ? "Highlighter" : `Highlighter (disabled for ${role})`}
+          disabled={!canEdit}
+          onClick={() => onSetTool("highlighter")}
+          className={iconBtn(tool === "highlighter", !canEdit)}
+        >
+          <Highlighter size={16} />
+          <span>Mark</span>
+        </button>
+        <button
+          title={canEdit ? "Eraser (E)" : `Eraser (disabled for ${role})`}
+          disabled={!canEdit}
+          onClick={() => onSetTool("eraser")}
+          className={iconBtn(tool === "eraser", !canEdit)}
+        >
+          <Eraser size={16} />
+          <span>Erase</span>
         </button>
 
         <div className={`w-8 h-px my-1 ${darkMode ? "bg-slate-800" : "bg-slate-200"}`} />
@@ -181,6 +248,21 @@ export default function StudioSidebar({
           <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-3">
             {activeTab === "elements" && (
               <>
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-wider opacity-55 mb-2">Media</div>
+                  <button
+                    disabled={!canEdit}
+                    onClick={() => fileInputRef.current?.click()}
+                    className={`w-full p-3 rounded-xl border flex items-center gap-3 transition disabled:opacity-40 ${cardCls}`}
+                  >
+                    <ImagePlus size={18} className="text-indigo-500 shrink-0" />
+                    <div className="text-left">
+                      <div className="text-xs font-semibold">Upload Image</div>
+                      <div className="text-[10px] opacity-60">PNG, JPG, WebP (≤ 1.5 MB)</div>
+                    </div>
+                  </button>
+                </div>
+
                 <div>
                   <div className="text-[10px] font-bold uppercase tracking-wider opacity-55 mb-2">Sticky Notes</div>
                   <div className="grid grid-cols-3 gap-2">
