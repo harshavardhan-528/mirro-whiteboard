@@ -33,6 +33,7 @@ import {
   Plus,
   Share2,
   LayoutGrid,
+  SquarePen,
 } from "lucide-react";
 import StudioRibbon, { type AlignMode } from "./components/StudioRibbon";
 import StudioSidebar from "./components/StudioSidebar";
@@ -100,6 +101,17 @@ interface DragState {
   arrowFromId?: string;
 }
 
+type AiMode = "architecture" | "sequence" | "retro" | "risk" | "actions";
+type AiScope = "board" | "selected";
+type LayoutPreset = "auto" | "horizontal" | "swimlanes" | "radial";
+
+interface AiSummaryCard {
+  title: string;
+  highlights: string[];
+  actions: string[];
+  createdAt: string;
+}
+
 const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
 const HIGHLIGHTER_COLOR = "#FACC15";
 const HIGHLIGHTER_WIDTH = 18;
@@ -145,6 +157,7 @@ export default function App() {
 
   // Freehand stroke & connector label state
   const [penColor, setPenColor] = useState("#0F172A");
+  const [highlighterColor, setHighlighterColor] = useState(HIGHLIGHTER_COLOR);
   const [draftStroke, setDraftStroke] = useState<{
     points: Point2D[];
     isHighlighter: boolean;
@@ -170,9 +183,16 @@ export default function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState<MentionNotification[]>([]);
 
+  // Upgraded AI Facilitator state
   const [aiOpen, setAiOpen] = useState(false);
   const [aiPrompt, setAiPrompt] = useState("Client -> API Gateway -> Redis -> PostgreSQL");
+  const [aiMode, setAiMode] = useState<AiMode>("architecture");
+  const [aiScope, setAiScope] = useState<AiScope>("board");
+  const [layoutPreset, setLayoutPreset] = useState<LayoutPreset>("auto");
+  const [checkpointBeforeAi, setCheckpointBeforeAi] = useState(true);
   const [aiJob, setAiJob] = useState<AiJobStatus | null>(null);
+  const [aiSummary, setAiSummary] = useState<AiSummaryCard | null>(null);
+  const [lastAiRequest, setLastAiRequest] = useState<{ task: "cluster" | "diagram" | "summary"; prompt: string } | null>(null);
   const [aiLogs, setAiLogs] = useState<AiLogEntry[]>([
     { id: "init", time: "Ready", text: "AI Facilitator connected to Yjs CRDT transaction queue.", kind: "info" },
   ]);
@@ -191,6 +211,8 @@ export default function App() {
   const lastCursorSentRef = useRef(0);
   const lastSavedCountRef = useRef(0);
   const seenMentionsRef = useRef<Set<string>>(new Set());
+  const aiPollRef = useRef<number | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
 
   const canEdit = role === "owner" || role === "editor";
   const canComment = role === "owner" || role === "editor" || role === "commenter";
@@ -234,8 +256,15 @@ export default function App() {
 
   const pushAiLog = (text: string, kind: "info" | "done" | "error" = "info") => {
     const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    setAiLogs((prev) => [{ id: crypto.randomUUID(), time, text, kind }, ...prev].slice(0, 12));
+    setAiLogs((prev) => [{ id: crypto.randomUUID(), time, text, kind }, ...prev].slice(0, 16));
   };
+
+  useEffect(() => {
+    return () => {
+      if (aiPollRef.current !== null) window.clearInterval(aiPollRef.current);
+      aiAbortRef.current?.abort();
+    };
+  }, []);
 
   // Auto-save a server snapshot every 2 minutes if the board changed
   useEffect(() => {
@@ -677,13 +706,13 @@ export default function App() {
     }
   };
 
-  // Freehand stroke helpers (pen vs highlighter defaults)
+  // Freehand stroke helpers (separate pen vs highlighter ink state)
   const startFreehandStroke = (pt: Point2D, activeTool: "pen" | "highlighter") => {
     const isHighlighter = activeTool === "highlighter";
     setDraftStroke({
       points: [pt],
       isHighlighter,
-      color: isHighlighter ? HIGHLIGHTER_COLOR : penColor,
+      color: isHighlighter ? highlighterColor : penColor,
       width: isHighlighter ? HIGHLIGHTER_WIDTH : PEN_WIDTH,
     });
   };
@@ -1242,26 +1271,65 @@ export default function App() {
     });
   };
 
-  const autoLayoutBoard = () => {
+  const autoLayoutBoard = (preset: LayoutPreset = layoutPreset) => {
     if (!canEdit || !docRef.current) return;
     const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const targetSet =
+      aiScope === "selected" && selectedIds.length > 0 ? new Set(selectedIds) : null;
     const items = Array.from(yObjects.values()).filter(
-      (o) => o.type !== "connector" && o.type !== "frame" && o.type !== "stroke" && !o.hidden
+      (o) =>
+        o.type !== "connector" &&
+        o.type !== "frame" &&
+        o.type !== "stroke" &&
+        !o.hidden &&
+        (!targetSet || targetSet.has(o.id))
     );
     if (items.length === 0) return;
-    const cols = Math.max(2, Math.min(4, Math.ceil(Math.sqrt(items.length))));
+
     docRef.current.transact(() => {
-      items.forEach((item, idx) => {
-        const col = idx % cols;
-        const row = Math.floor(idx / cols);
-        yObjects.set(item.id, {
-          ...item,
-          x: snap(120 + col * (Math.max(item.w, 180) + 60)),
-          y: snap(140 + row * (Math.max(item.h, 110) + 60)),
+      if (preset === "horizontal") {
+        let cursorX = 120;
+        items.forEach((item) => {
+          yObjects.set(item.id, { ...item, x: snap(cursorX), y: snap(240) });
+          cursorX += Math.max(item.w, 180) + 64;
         });
-      });
+      } else if (preset === "swimlanes") {
+        const lanes = 3;
+        items.forEach((item, idx) => {
+          const lane = idx % lanes;
+          const col = Math.floor(idx / lanes);
+          yObjects.set(item.id, {
+            ...item,
+            x: snap(120 + col * (Math.max(item.w, 200) + 70)),
+            y: snap(140 + lane * 200),
+          });
+        });
+      } else if (preset === "radial") {
+        const cx = 560;
+        const cy = 360;
+        const radius = Math.max(180, items.length * 42);
+        items.forEach((item, idx) => {
+          const angle = (2 * Math.PI * idx) / items.length;
+          yObjects.set(item.id, {
+            ...item,
+            x: snap(cx + Math.cos(angle) * radius - item.w / 2),
+            y: snap(cy + Math.sin(angle) * radius - item.h / 2),
+          });
+        });
+      } else {
+        const cols = Math.max(2, Math.min(4, Math.ceil(Math.sqrt(items.length))));
+        items.forEach((item, idx) => {
+          const col = idx % cols;
+          const row = Math.floor(idx / cols);
+          yObjects.set(item.id, {
+            ...item,
+            x: snap(120 + col * (Math.max(item.w, 180) + 60)),
+            y: snap(140 + row * (Math.max(item.h, 110) + 60)),
+          });
+        });
+      }
     });
-    pushAiLog(`Auto-aligned ${items.length} objects into a ${cols}-column grid.`, "done");
+    pushAiLog(`Applied "${preset}" layout to ${items.length} objects.`, "done");
     setTimeout(zoomToFit, 80);
   };
 
@@ -1282,18 +1350,81 @@ export default function App() {
     setTimeout(zoomToFit, 80);
   };
 
+  const cancelAiJob = () => {
+    if (aiPollRef.current !== null) {
+      window.clearInterval(aiPollRef.current);
+      aiPollRef.current = null;
+    }
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    setAiJob((prev) => (prev ? { ...prev, status: "error", message: "Cancelled by user." } : null));
+    pushAiLog("Cancelled active AI job.", "info");
+  };
+
+  const buildLocalSummary = (scopeItems: BoardObject[]): AiSummaryCard => {
+    const stickies = scopeItems.filter((o) => o.type === "sticky").map((o) => o.text.trim()).filter(Boolean);
+    const nodes = scopeItems.filter((o) => o.type !== "connector" && o.type !== "stroke" && o.type !== "frame");
+    const connectors = objects.filter((o) => o.type === "connector");
+    const highlights = [
+      `${nodes.length} nodes across ${visibleFrames.length} frames, linked by ${connectors.length} connectors.`,
+      stickies.length ? `Top notes: ${stickies.slice(0, 3).join(" · ")}` : "No sticky notes in current scope.",
+      aiMode === "risk"
+        ? "Check single-point-of-failure nodes and unguarded external boundaries."
+        : aiMode === "sequence"
+        ? "Verify auth tokens, retry backoff, and idempotency keys on each hop."
+        : "Confirm owners and SLAs for every service box.",
+    ];
+    const actions = [
+      "Assign an owner and target milestone to each core component.",
+      "Resolve open @mention comment pins before freezing the diagram.",
+      "Save a named checkpoint in History after finalizing layout.",
+    ];
+    return {
+      title: `${aiMode.toUpperCase()} Brief (${aiScope === "selected" && selectedIds.length ? "Selection" : "Board"})`,
+      highlights,
+      actions,
+      createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+    };
+  };
+
   // AI Facilitator
   const runAiTask = async (task: "cluster" | "diagram" | "summary", customPrompt?: string) => {
     if (!boardId || !token || !canEdit) return;
+    if (aiPollRef.current !== null) {
+      window.clearInterval(aiPollRef.current);
+      aiPollRef.current = null;
+    }
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+
     const promptToSend = customPrompt ?? aiPrompt;
+    setLastAiRequest({ task, prompt: promptToSend });
     setAiOpen(true);
-    pushAiLog(`Queued AI ${task}: "${promptToSend.slice(0, 40)}"`, "info");
+
+    if (checkpointBeforeAi && task !== "summary" && objects.length > 0) {
+      await createCheckpoint(`Before AI: ${task}`);
+    }
+
+    const effectiveScope: AiScope = aiScope === "selected" && selectedIds.length > 0 ? "selected" : "board";
+    const scopedPrompt = `[mode=${aiMode}; scope=${effectiveScope}; layout=${layoutPreset}; selectedIds=${selectedIds.join(",")}] ${promptToSend}`;
+
+    pushAiLog(`Queued AI ${task} (${aiMode}, ${effectiveScope}): "${promptToSend.slice(0, 44)}"`, "info");
     setAiJob({ id: "pending", task, status: "queued", progress: 10, message: "Planning changes..." });
+
     try {
       const res = await fetch(`${API_BASE}/api/boards/${boardId}/ai`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ task, prompt: promptToSend }),
+        body: JSON.stringify({
+          task,
+          prompt: scopedPrompt,
+          mode: aiMode,
+          scope: effectiveScope,
+          layout: layoutPreset,
+          selectedIds: effectiveScope === "selected" ? selectedIds : undefined,
+        }),
+        signal: controller.signal,
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: "Failed to start AI job" }));
@@ -1302,31 +1433,81 @@ export default function App() {
         return;
       }
       const { jobId } = await res.json();
-      const poll = window.setInterval(async () => {
+      aiPollRef.current = window.setInterval(async () => {
         try {
           const pollRes = await fetch(`${API_BASE}/api/boards/${boardId}/ai/${jobId}`, {
             headers: { Authorization: `Bearer ${token}` },
+            signal: controller.signal,
           });
           if (!pollRes.ok) {
-            clearInterval(poll);
+            if (aiPollRef.current !== null) window.clearInterval(aiPollRef.current);
+            aiPollRef.current = null;
             return;
           }
           const job: AiJobStatus = await pollRes.json();
           setAiJob(job);
           if (job.status === "done") {
-            clearInterval(poll);
+            if (aiPollRef.current !== null) window.clearInterval(aiPollRef.current);
+            aiPollRef.current = null;
             pushAiLog(job.message, "done");
+            if (task === "summary") {
+              const scopeItems =
+                effectiveScope === "selected"
+                  ? objects.filter((o) => selectedIds.includes(o.id))
+                  : objects;
+              setAiSummary(buildLocalSummary(scopeItems));
+            } else if (layoutPreset !== "auto") {
+              autoLayoutBoard(layoutPreset);
+            }
           } else if (job.status === "error") {
-            clearInterval(poll);
+            if (aiPollRef.current !== null) window.clearInterval(aiPollRef.current);
+            aiPollRef.current = null;
             pushAiLog(job.message, "error");
           }
         } catch {
-          clearInterval(poll);
+          if (aiPollRef.current !== null) window.clearInterval(aiPollRef.current);
+          aiPollRef.current = null;
         }
       }, 250);
-    } catch {
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError") return;
       setAiJob({ id: "err", task, status: "error", progress: 100, message: "Network error" });
       pushAiLog("Network error calling AI endpoint", "error");
+    }
+  };
+
+  const insertSummaryAsSticky = () => {
+    if (!aiSummary) return;
+    const body = [
+      aiSummary.title,
+      ...aiSummary.highlights.map((h) => `• ${h}`),
+      "Next:",
+      ...aiSummary.actions.map((a) => `- ${a}`),
+    ].join("\n");
+    insertObjectAtCenter({
+      type: "sticky",
+      w: 280,
+      h: 220,
+      text: body,
+      color: "#DBEAFE",
+      align: "left",
+    });
+    pushAiLog("Inserted AI summary brief as a sticky note.", "done");
+  };
+
+  const copySummaryToClipboard = async () => {
+    if (!aiSummary) return;
+    const text = [
+      aiSummary.title,
+      ...aiSummary.highlights.map((h) => `- ${h}`),
+      "Actions:",
+      ...aiSummary.actions.map((a) => `- ${a}`),
+    ].join("\n");
+    try {
+      await navigator.clipboard?.writeText(text);
+      pushAiLog("Copied AI summary brief to clipboard.", "done");
+    } catch {
+      pushAiLog("Clipboard write blocked by browser.", "error");
     }
   };
 
@@ -1920,7 +2101,7 @@ export default function App() {
       { id: "group", label: "Group Selection (Ctrl+G)", action: groupSelected, disabled: !canEdit || selectedIds.length < 2 },
       { id: "ungroup", label: "Ungroup Selection (Ctrl+Shift+G)", action: ungroupSelected, disabled: !canEdit || selectedIds.length === 0 },
       { id: "clear", label: "Clear / Reset Entire Board", action: clearBoard, disabled: !canEdit },
-      { id: "layout", label: "Auto-Layout: Clean Up Nodes", action: autoLayoutBoard, disabled: !canEdit },
+      { id: "layout", label: "Auto-Layout: Clean Up Nodes", action: () => autoLayoutBoard(layoutPreset), disabled: !canEdit },
       { id: "tpl", label: "Browse Templates Panel", action: () => setSidebarTab("templates") },
       { id: "layers", label: "Open Layers Panel", action: () => setSidebarTab("layers") },
       { id: "selectall", label: "Select All Objects (Ctrl+A)", action: () => setSelectedIds(allVisibleBoxes.map((o) => o.id)) },
@@ -1938,7 +2119,7 @@ export default function App() {
     if (!cmdQuery.trim()) return list;
     const q = cmdQuery.toLowerCase();
     return list.filter((c) => c.label.toLowerCase().includes(q));
-  }, [darkMode, snapToGrid, canEdit, cmdQuery, allVisibleBoxes, selectedIds.length]);
+  }, [darkMode, snapToGrid, canEdit, cmdQuery, allVisibleBoxes, selectedIds.length, layoutPreset]);
 
   const minimap = useMemo(() => {
     const W = 152;
@@ -2450,8 +2631,11 @@ export default function App() {
           darkMode={darkMode}
           canEdit={canEdit}
           activeTool={tool}
-          penColor={penColor}
-          onChangePenColor={setPenColor}
+          penColor={tool === "highlighter" ? highlighterColor : penColor}
+          onChangePenColor={(hex) => {
+            if (tool === "highlighter") setHighlighterColor(hex);
+            else setPenColor(hex);
+          }}
           selectedObjs={selectedObjs}
           snapToGrid={snapToGrid}
           onToggleGrid={() => setSnapToGrid((v) => !v)}
@@ -2734,9 +2918,69 @@ export default function App() {
             </div>
             <button onClick={() => setAiOpen(false)} className="opacity-50 hover:opacity-100"><X size={16} /></button>
           </div>
-          <button onClick={autoLayoutBoard} className="flex items-center justify-center gap-2 w-full px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow">
-            <Wand2 size={14} /> Auto-Layout & Clean Up Board
-          </button>
+
+          {/* Mode + Scope */}
+          <div className="grid grid-cols-2 gap-1.5">
+            <label className="flex flex-col gap-1 text-[10px] font-semibold opacity-75">
+              Mode
+              <select
+                value={aiMode}
+                onChange={(e) => setAiMode(e.target.value as AiMode)}
+                className={`px-2 py-1.5 rounded-lg border text-[11px] outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+              >
+                <option value="architecture">Architecture</option>
+                <option value="sequence">Sequence / API</option>
+                <option value="retro">Sprint Retro</option>
+                <option value="risk">Risk Audit</option>
+                <option value="actions">Action Items</option>
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[10px] font-semibold opacity-75">
+              Scope
+              <select
+                value={aiScope}
+                onChange={(e) => setAiScope(e.target.value as AiScope)}
+                className={`px-2 py-1.5 rounded-lg border text-[11px] outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+              >
+                <option value="board">Whole Board</option>
+                <option value="selected">Selected ({selectedIds.length})</option>
+              </select>
+            </label>
+          </div>
+
+          {/* Layout Preset + Auto-Checkpoint */}
+          <div className="flex items-center gap-1.5">
+            <select
+              value={layoutPreset}
+              onChange={(e) => setLayoutPreset(e.target.value as LayoutPreset)}
+              className={`flex-1 px-2 py-1.5 rounded-xl border text-[11px] font-medium outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+              title="Layout preset for Auto-Layout & AI diagrams"
+            >
+              <option value="auto">Layout: Grid</option>
+              <option value="horizontal">Layout: Pipeline</option>
+              <option value="swimlanes">Layout: Swimlanes</option>
+              <option value="radial">Layout: Radial</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => autoLayoutBoard(layoutPreset)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow shrink-0"
+            >
+              <Wand2 size={13} /> Layout
+            </button>
+          </div>
+
+          <label className="flex items-center gap-2 text-[11px] opacity-80 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={checkpointBeforeAi}
+              onChange={(e) => setCheckpointBeforeAi(e.target.checked)}
+              className="accent-indigo-600 rounded"
+            />
+            Save safety checkpoint before AI edits
+          </label>
+
+          {/* Prompt Input */}
           <div className="flex flex-col gap-1.5">
             <label className="text-[11px] font-semibold opacity-70">Describe a diagram or workflow</label>
             <div className="flex gap-1.5">
@@ -2748,11 +2992,13 @@ export default function App() {
                 placeholder="Client -> Gateway -> DB"
                 className={`flex-1 px-2.5 py-2 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-indigo-500 ${darkMode ? "bg-slate-800 border-slate-600" : "bg-white border-slate-300"}`}
               />
-              <button onClick={() => runAiTask("diagram")} className="p-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white">
+              <button onClick={() => runAiTask("diagram")} className="p-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white" title="Generate diagram">
                 <Send size={14} />
               </button>
             </div>
           </div>
+
+          {/* Preset Chips */}
           <div className="flex flex-wrap gap-1.5">
             {[
               { label: "SaaS Backend", prompt: "Browser -> CDN -> API Gateway -> Redis -> Postgres" },
@@ -2768,6 +3014,8 @@ export default function App() {
               </button>
             ))}
           </div>
+
+          {/* Actions */}
           <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-500/20">
             <button onClick={() => runAiTask("cluster")} className={`flex items-center justify-center gap-1.5 px-2 py-2 rounded-xl text-xs font-medium ${darkMode ? "bg-slate-800 hover:bg-slate-700" : "bg-slate-100 hover:bg-slate-200"}`}>
               <Layers size={14} className="text-indigo-500" /> Cluster Notes
@@ -2776,17 +3024,68 @@ export default function App() {
               <FileText size={14} className="text-indigo-500" /> Summarize
             </button>
           </div>
+
+          {/* Job Progress + Cancel/Retry */}
           {aiJob && (
             <div className="bg-slate-500/10 border border-slate-500/20 rounded-xl p-2.5 flex flex-col gap-1.5">
-              <div className="flex justify-between text-[11px] font-semibold">
-                <span>{aiJob.message}</span>
-                <span>{aiJob.progress}%</span>
+              <div className="flex justify-between items-center text-[11px] font-semibold gap-2">
+                <span className="truncate">{aiJob.message}</span>
+                <span className="shrink-0">{aiJob.progress}%</span>
               </div>
               <div className="w-full h-1.5 bg-slate-500/20 rounded-full overflow-hidden">
                 <div className={`h-full transition-all duration-300 ${aiJob.status === "error" ? "bg-red-500" : "bg-indigo-500"}`} style={{ width: `${aiJob.progress}%` }} />
               </div>
+              <div className="flex justify-end gap-2">
+                {(aiJob.status === "queued" || aiJob.status === "running") && (
+                  <button type="button" onClick={cancelAiJob} className="text-[10px] font-semibold text-amber-500 hover:underline">
+                    Cancel
+                  </button>
+                )}
+                {aiJob.status === "error" && lastAiRequest && (
+                  <button
+                    type="button"
+                    onClick={() => runAiTask(lastAiRequest.task, lastAiRequest.prompt)}
+                    className="text-[10px] font-semibold text-indigo-400 hover:underline"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
             </div>
           )}
+
+          {/* Structured Summary Card */}
+          {aiSummary && (
+            <div className={`rounded-xl border p-2.5 flex flex-col gap-1.5 text-[11px] ${darkMode ? "bg-slate-800/80 border-slate-700" : "bg-indigo-50/60 border-indigo-200"}`}>
+              <div className="flex items-center justify-between font-bold">
+                <span className="truncate">{aiSummary.title}</span>
+                <span className="text-[10px] opacity-60">{aiSummary.createdAt}</span>
+              </div>
+              <ul className="list-disc pl-4 space-y-0.5 opacity-90">
+                {aiSummary.highlights.map((h, i) => (
+                  <li key={i}>{h}</li>
+                ))}
+              </ul>
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={insertSummaryAsSticky}
+                  className="flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-semibold"
+                >
+                  <SquarePen size={11} /> Insert Sticky
+                </button>
+                <button
+                  type="button"
+                  onClick={copySummaryToClipboard}
+                  className="flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-500/30 hover:bg-slate-500/10 text-[10px] font-semibold"
+                >
+                  <Copy size={11} /> Copy
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Execution Log */}
           <div className="flex-1 overflow-y-auto border-t border-slate-500/20 pt-2 flex flex-col gap-1.5">
             <div className="text-[10px] font-bold uppercase tracking-wider opacity-50">Execution Log</div>
             {aiLogs.map((log) => (

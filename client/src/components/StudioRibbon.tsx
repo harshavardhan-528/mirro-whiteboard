@@ -141,9 +141,10 @@ export default function StudioRibbon({
   onDelete,
 }: StudioRibbonProps) {
   const singleObj = selectedObjs.length === 1 ? selectedObjs[0] : null;
-  const singleFontSize = singleObj && singleObj.type !== "stroke" && singleObj.type !== "connector"
-    ? resolveFontSize(singleObj)
-    : 14;
+  const singleFontSize =
+    singleObj && singleObj.type !== "stroke" && singleObj.type !== "connector"
+      ? resolveFontSize(singleObj)
+      : 14;
   const [fontSizeDraft, setFontSizeDraft] = useState(String(singleFontSize));
 
   useEffect(() => {
@@ -183,8 +184,6 @@ export default function StudioRibbon({
   const renderInkControls = (primaryStroke?: BoardObject) => {
     const activeInkColor = primaryStroke
       ? primaryStroke.strokeColor || (primaryStroke.isHighlighter ? "#FACC15" : "#0F172A")
-      : activeTool === "highlighter"
-      ? "#FACC15"
       : penColor;
 
     const currentStrokeWidth = primaryStroke ? resolveStrokeWidth(primaryStroke) : 3;
