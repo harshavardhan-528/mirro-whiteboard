@@ -1,10 +1,20 @@
 import { v4 as uuidv4 } from "uuid";
 
 export type ShapeKind = "box" | "diamond" | "pill" | "card" | "badge";
+export type AiMode = "architecture" | "sequence" | "retro" | "risk" | "actions";
+export type AiScope = "board" | "selected";
+export type LayoutPreset = "auto" | "horizontal" | "swimlanes" | "radial";
+
+export interface AiOptions {
+  mode?: AiMode;
+  scope?: AiScope;
+  layout?: LayoutPreset;
+  selectedIds?: string[];
+}
 
 export interface BoardObject {
   id: string;
-  type: "sticky" | "rect" | "ellipse" | "text" | "connector" | "frame";
+  type: "sticky" | "rect" | "ellipse" | "text" | "connector" | "frame" | "stroke" | "image";
   shapeKind?: ShapeKind;
   x: number;
   y: number;
@@ -32,6 +42,7 @@ export interface BoardObject {
   rotation?: number;
   fromId?: string;
   toId?: string;
+  label?: string;
   aiTag?: "cluster-frame" | "summary";
   updatedAt?: number;
 }
@@ -43,6 +54,8 @@ export interface AiTaskResult {
   deleteIds: string[];
   mode: "llm" | "rule";
   summary: string;
+  highlights?: string[];
+  actionItems?: string[];
 }
 
 interface ThemeRule {
@@ -116,6 +129,14 @@ const FALLBACK_PALETTE = [
   { stickyColor: "#FEF08A", frameColor: "#FEFCE8" },
 ];
 
+const MODE_EDGE_LABELS: Record<AiMode, string> = {
+  architecture: "RPC / HTTPS",
+  sequence: "step",
+  retro: "leads to",
+  risk: "exposes",
+  actions: "unblocks",
+};
+
 const DIAGRAM_TEMPLATES: {
   keywords: string[];
   steps: { label: string; kind?: ShapeKind }[];
@@ -182,8 +203,41 @@ function escapeRegex(s: string): string {
 }
 
 function matchesKeyword(text: string, keyword: string): boolean {
-  const re = new RegExp(`\\b${escapeRegex(keyword)}\\b`, "i");
-  return re.test(text);
+  return new RegExp(`\\b${escapeRegex(keyword)}\\b`, "i").test(text);
+}
+
+function parsePromptMeta(prompt: string, explicit?: AiOptions): {
+  cleanPrompt: string;
+  mode: AiMode;
+  scope: AiScope;
+  layout: LayoutPreset;
+  selectedIds: string[];
+} {
+  let mode: AiMode = explicit?.mode ?? "architecture";
+  let scope: AiScope = explicit?.scope ?? "board";
+  let layout: LayoutPreset = explicit?.layout ?? "auto";
+  let selectedIds: string[] = explicit?.selectedIds ?? [];
+
+  const match = prompt.match(/^\[([^\]]+)\]\s*(.*)$/);
+  if (!match) {
+    return { cleanPrompt: prompt.trim(), mode, scope, layout, selectedIds };
+  }
+
+  const metaParts = match[1].split(";").map((p) => p.trim());
+  for (const part of metaParts) {
+    const [k, v] = part.split("=").map((s) => s.trim());
+    if (k === "mode" && (v === "architecture" || v === "sequence" || v === "retro" || v === "risk" || v === "actions")) {
+      mode = explicit?.mode ?? v;
+    } else if (k === "scope" && (v === "board" || v === "selected")) {
+      scope = explicit?.scope ?? v;
+    } else if (k === "layout" && (v === "auto" || v === "horizontal" || v === "swimlanes" || v === "radial")) {
+      layout = explicit?.layout ?? v;
+    } else if (k === "selectedIds" && v && selectedIds.length === 0) {
+      selectedIds = v.split(",").filter(Boolean);
+    }
+  }
+
+  return { cleanPrompt: (match[2] || prompt).trim(), mode, scope, layout, selectedIds };
 }
 
 function isSummarySticky(o: BoardObject): boolean {
@@ -194,7 +248,7 @@ function isSummarySticky(o: BoardObject): boolean {
 }
 
 function getBounds(objects: BoardObject[]) {
-  const boxes = objects.filter((o) => o.type !== "connector" && !o.hidden);
+  const boxes = objects.filter((o) => o.type !== "connector" && o.type !== "stroke" && !o.hidden);
   if (boxes.length === 0) return null;
   return {
     minX: Math.min(...boxes.map((o) => o.x)),
@@ -214,10 +268,7 @@ function extractJson(raw: string): string {
   return trimmed;
 }
 
-async function callOptionalLlmJson<T>(
-  systemPrompt: string,
-  userPrompt: string
-): Promise<T | null> {
+async function callOptionalLlmJson<T>(systemPrompt: string, userPrompt: string): Promise<T | null> {
   const apiUrl = process.env.LLM_API_URL?.trim();
   const apiKey = process.env.LLM_API_KEY?.trim();
   const model = process.env.LLM_MODEL?.trim();
@@ -243,9 +294,7 @@ async function callOptionalLlmJson<T>(
       signal: controller.signal,
     });
     if (!res.ok) return null;
-    const data = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
+    const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
     const content = data?.choices?.[0]?.message?.content;
     if (!content) return null;
     return JSON.parse(extractJson(content)) as T;
@@ -256,16 +305,28 @@ async function callOptionalLlmJson<T>(
   }
 }
 
-export async function clusterStickies(objects: BoardObject[]): Promise<AiTaskResult> {
+export async function clusterStickies(
+  objects: BoardObject[],
+  options?: AiOptions
+): Promise<AiTaskResult> {
+  const selectedSet =
+    options?.scope === "selected" && options.selectedIds?.length
+      ? new Set(options.selectedIds)
+      : null;
+
   const stickies = objects.filter(
-    (o) => o.type === "sticky" && !isSummarySticky(o) && !o.hidden
+    (o) =>
+      o.type === "sticky" &&
+      !isSummarySticky(o) &&
+      !o.hidden &&
+      (!selectedSet || selectedSet.has(o.id))
   );
   if (stickies.length === 0) {
     return {
       upsert: [],
       deleteIds: [],
       mode: "rule",
-      summary: "No sticky notes found to cluster.",
+      summary: selectedSet ? "No selected sticky notes found to cluster." : "No sticky notes found to cluster.",
     };
   }
 
@@ -280,20 +341,15 @@ export async function clusterStickies(objects: BoardObject[]): Promise<AiTaskRes
       .map((o) => o.id)
   );
 
-  // Try optional LLM semantic clustering first
   let mode: "llm" | "rule" = "rule";
-  let groups: Array<{
-    label: string;
-    stickyColor: string;
-    frameColor: string;
-    items: BoardObject[];
-  }> = [];
+  let groups: Array<{ label: string; stickyColor: string; frameColor: string; items: BoardObject[] }> = [];
 
-  const llmResp = await callOptionalLlmJson<{
-    groups?: Array<{ label?: string; ids?: string[] }>;
-  }>(
+  const llmResp = await callOptionalLlmJson<{ groups?: Array<{ label?: string; ids?: string[] }> }>(
     'You group whiteboard sticky notes into 2-5 concise thematic clusters. Respond strictly with JSON: {"groups":[{"label":"Theme Name","ids":["id1"]}]}',
-    JSON.stringify(stickies.map((s) => ({ id: s.id, text: (s.text || "").slice(0, 200) })))
+    JSON.stringify({
+      mode: options?.mode ?? "architecture",
+      notes: stickies.map((s) => ({ id: s.id, text: (s.text || "").slice(0, 200) })),
+    })
   );
 
   if (Array.isArray(llmResp?.groups) && llmResp.groups.length > 0) {
@@ -316,52 +372,35 @@ export async function clusterStickies(objects: BoardObject[]): Promise<AiTaskRes
     });
     const leftover = stickies.filter((s) => !assigned.has(s.id));
     if (leftover.length > 0) {
-      groups.push({
-        label: "General Notes",
-        stickyColor: "#FDE68A",
-        frameColor: "#F8FAFC",
-        items: leftover,
-      });
+      groups.push({ label: "General Notes", stickyColor: "#FDE68A", frameColor: "#F8FAFC", items: leftover });
     }
     if (groups.length > 0) mode = "llm";
   }
 
-  // Deterministic word-boundary clustering fallback
   if (groups.length === 0) {
-    const buckets = new Map<
-      string,
-      { stickyColor: string; frameColor: string; items: BoardObject[] }
-    >();
+    const buckets = new Map<string, { stickyColor: string; frameColor: string; items: BoardObject[] }>();
     for (const s of stickies) {
       const text = s.text || "";
-      const match = THEME_RULES.find((r) =>
-        r.keywords.some((k) => matchesKeyword(text, k))
-      );
+      const match = THEME_RULES.find((r) => r.keywords.some((k) => matchesKeyword(text, k)));
       const label = match ? match.label : "General Notes";
       const stickyColor = match ? match.stickyColor : "#FDE68A";
       const frameColor = match ? match.frameColor : "#F8FAFC";
-      if (!buckets.has(label)) {
-        buckets.set(label, { stickyColor, frameColor, items: [] });
-      }
+      if (!buckets.has(label)) buckets.set(label, { stickyColor, frameColor, items: [] });
       buckets.get(label)!.items.push(s);
     }
     groups = Array.from(buckets.entries()).map(([label, g]) => ({ label, ...g }));
   }
 
-  // Place clusters cleanly below any non-cluster, non-sticky content to avoid overlap
   const otherObjects = objects.filter(
-    (o) =>
-      o.type !== "connector" &&
-      o.type !== "sticky" &&
-      !oldClusterFrameIds.has(o.id) &&
-      !o.hidden
+    (o) => o.type !== "connector" && o.type !== "sticky" && !oldClusterFrameIds.has(o.id) && !o.hidden
   );
   const otherBounds = getBounds(otherObjects);
   const baseStartX = 80;
   const baseStartY = otherBounds ? otherBounds.maxY + 80 : 80;
 
   const upsert: BoardObject[] = [];
-  const maxColsPerRow = 3;
+  const layout = options?.layout ?? "auto";
+  const maxColsPerRow = layout === "horizontal" ? Math.max(1, groups.length) : 3;
   const frameW = 440;
   const frameGapX = 48;
   const frameGapY = 60;
@@ -443,7 +482,9 @@ function layoutDiagram(
   specNodes: DiagramSpecNode[],
   specEdges: DiagramSpecEdge[],
   startX: number,
-  startY: number
+  startY: number,
+  layout: LayoutPreset = "auto",
+  edgeDefaultLabel = ""
 ): BoardObject[] {
   const cols = 4;
   const cellW = 240;
@@ -453,16 +494,36 @@ function layoutDiagram(
   const placedNodes: BoardObject[] = [];
 
   specNodes.forEach((n, i) => {
-    const row = Math.floor(i / cols);
-    const colInRow = i % cols;
-    // Serpentine layout keeps row transitions short and clean
-    const col = row % 2 === 0 ? colInRow : cols - 1 - colInRow;
     const isDecision = n.kind === "diamond" || n.label.trim().endsWith("?");
     const kind: ShapeKind = isDecision ? "diamond" : n.kind || "card";
     const w = kind === "diamond" ? 164 : kind === "pill" ? 164 : 186;
     const h = kind === "diamond" ? 132 : kind === "pill" ? 64 : 88;
-    const x = startX + col * cellW + Math.round((cellW - w) / 2);
-    const y = startY + row * cellH + Math.round((cellH - h) / 2);
+
+    let x = startX;
+    let y = startY;
+    if (layout === "horizontal") {
+      x = startX + i * (w + 68);
+      y = startY + 24;
+    } else if (layout === "swimlanes") {
+      const lane = i % 3;
+      const laneCol = Math.floor(i / 3);
+      x = startX + laneCol * (w + 76);
+      y = startY + lane * 185;
+    } else if (layout === "radial") {
+      const cx = startX + 440;
+      const cy = startY + 240;
+      const radius = Math.max(170, specNodes.length * 42);
+      const angle = (2 * Math.PI * i) / Math.max(1, specNodes.length);
+      x = Math.round(cx + Math.cos(angle) * radius - w / 2);
+      y = Math.round(cy + Math.sin(angle) * radius - h / 2);
+    } else {
+      const row = Math.floor(i / cols);
+      const colInRow = i % cols;
+      const col = row % 2 === 0 ? colInRow : cols - 1 - colInRow;
+      x = startX + col * cellW + Math.round((cellW - w) / 2);
+      y = startY + row * cellH + Math.round((cellH - h) / 2);
+    }
+
     const color =
       i === 0
         ? "#BBF7D0"
@@ -506,7 +567,8 @@ function layoutDiagram(
       y: Math.min(ay, by),
       w: Math.max(8, Math.abs(bx - ax)),
       h: Math.max(4, Math.abs(by - ay)),
-      text: (edge.label || "").trim(),
+      text: (edge.label || edgeDefaultLabel).trim(),
+      label: (edge.label || edgeDefaultLabel).trim(),
       fromId: a.id,
       toId: b.id,
       strokeColor: "#475569",
@@ -522,14 +584,20 @@ function layoutDiagram(
 
 export async function textToDiagram(
   prompt: string,
-  existingObjects: BoardObject[] = []
+  existingObjects: BoardObject[] = [],
+  options?: AiOptions
 ): Promise<AiTaskResult> {
-  const clean = prompt.trim() || "Client -> API Gateway -> Database";
-  const bounds = getBounds(existingObjects);
+  const parsedMeta = parsePromptMeta(prompt, options);
+  const clean = parsedMeta.cleanPrompt || "Client -> API Gateway -> Database";
+  const scopedExisting =
+    parsedMeta.scope === "selected" && parsedMeta.selectedIds.length
+      ? existingObjects.filter((o) => parsedMeta.selectedIds.includes(o.id))
+      : existingObjects;
+  const bounds = getBounds(scopedExisting.length > 0 ? scopedExisting : existingObjects);
   const startX = 100;
   const startY = bounds ? bounds.maxY + 90 : 180;
+  const edgeLabel = MODE_EDGE_LABELS[parsedMeta.mode];
 
-  // Explicit arrow/comma/then chains run instantaneously & deterministically
   const rawSteps = clean
     .split(/\s*(?:->|→|=>|,|;|\||\n|\bthen\b)\s*/i)
     .map((s) => s.trim())
@@ -544,39 +612,29 @@ export async function textToDiagram(
           ? "pill"
           : "card",
     }));
-    const edges: DiagramSpecEdge[] = nodes
-      .slice(0, -1)
-      .map((_, i) => ({ from: i, to: i + 1 }));
-    const created = layoutDiagram(nodes, edges, startX, startY);
+    const edges: DiagramSpecEdge[] = nodes.slice(0, -1).map((_, i) => ({ from: i, to: i + 1 }));
+    const created = layoutDiagram(nodes, edges, startX, startY, parsedMeta.layout, edgeLabel);
     return {
       upsert: created,
       deleteIds: [],
       mode: "rule",
-      summary: `Generated ${nodes.length}-step diagram (${edges.length} connectors)`,
+      summary: `Generated ${nodes.length}-step ${parsedMeta.mode} diagram (${edges.length} connectors)`,
     };
   }
 
-  // Open-ended prompt: try optional LLM first
   const llmSpec = await callOptionalLlmJson<{
     nodes?: Array<{ label?: string; kind?: ShapeKind }>;
     edges?: Array<{ from?: number; to?: number; label?: string }>;
   }>(
     'Generate a clear process or architecture flowchart as strict JSON: {"nodes":[{"label":"Short Label","kind":"pill|card|diamond"}],"edges":[{"from":0,"to":1,"label":""}]}. Keep 3-8 concise nodes with 0-based edge indices.',
-    clean
+    JSON.stringify({ mode: parsedMeta.mode, prompt: clean })
   );
 
-  if (
-    Array.isArray(llmSpec?.nodes) &&
-    llmSpec.nodes.length >= 2 &&
-    llmSpec.nodes.length <= 12
-  ) {
+  if (Array.isArray(llmSpec?.nodes) && llmSpec.nodes.length >= 2 && llmSpec.nodes.length <= 12) {
     const validNodes: DiagramSpecNode[] = llmSpec.nodes
       .map((n) => ({
         label: String(n.label || "").trim().slice(0, 48),
-        kind:
-          n.kind === "pill" || n.kind === "diamond" || n.kind === "card"
-            ? n.kind
-            : "card",
+        kind: n.kind === "pill" || n.kind === "diamond" || n.kind === "card" ? n.kind : "card",
       }))
       .filter((n) => n.label.length > 0);
     if (validNodes.length >= 2) {
@@ -595,27 +653,21 @@ export async function textToDiagram(
             .map((e) => ({
               from: e.from as number,
               to: e.to as number,
-              label: typeof e.label === "string" ? e.label.slice(0, 24) : "",
+              label: typeof e.label === "string" ? e.label.slice(0, 24) : edgeLabel,
             }))
         : [];
-      const edges =
-        validEdges.length > 0
-          ? validEdges
-          : validNodes.slice(0, -1).map((_, i) => ({ from: i, to: i + 1 }));
-      const created = layoutDiagram(validNodes, edges, startX, startY);
+      const edges = validEdges.length > 0 ? validEdges : validNodes.slice(0, -1).map((_, i) => ({ from: i, to: i + 1 }));
+      const created = layoutDiagram(validNodes, edges, startX, startY, parsedMeta.layout, edgeLabel);
       return {
         upsert: created,
         deleteIds: [],
         mode: "llm",
-        summary: `Generated ${validNodes.length}-node AI diagram (${edges.length} connectors)`,
+        summary: `Generated ${validNodes.length}-node AI ${parsedMeta.mode} diagram (${edges.length} connectors)`,
       };
     }
   }
 
-  // Context-aware deterministic fallback templates
-  const template = DIAGRAM_TEMPLATES.find((t) =>
-    t.keywords.some((k) => matchesKeyword(clean, k))
-  );
+  const template = DIAGRAM_TEMPLATES.find((t) => t.keywords.some((k) => matchesKeyword(clean, k)));
   const fallbackNodes: DiagramSpecNode[] = template
     ? template.steps
     : [
@@ -625,24 +677,30 @@ export async function textToDiagram(
         { label: "Redis Cache", kind: "card" },
         { label: "Primary Database", kind: "pill" },
       ];
-  const fallbackEdges: DiagramSpecEdge[] = fallbackNodes
-    .slice(0, -1)
-    .map((_, i) => ({ from: i, to: i + 1 }));
-  const created = layoutDiagram(fallbackNodes, fallbackEdges, startX, startY);
+  const fallbackEdges: DiagramSpecEdge[] = fallbackNodes.slice(0, -1).map((_, i) => ({ from: i, to: i + 1 }));
+  const created = layoutDiagram(fallbackNodes, fallbackEdges, startX, startY, parsedMeta.layout, edgeLabel);
   return {
     upsert: created,
     deleteIds: [],
     mode: "rule",
-    summary: `Generated ${fallbackNodes.length}-step diagram (${fallbackEdges.length} connectors)`,
+    summary: `Generated ${fallbackNodes.length}-step ${parsedMeta.mode} diagram (${fallbackEdges.length} connectors)`,
   };
 }
 
 export async function summarizeBoard(
   objects: BoardObject[],
-  commentCount = 0
+  commentCount = 0,
+  options?: AiOptions
 ): Promise<AiTaskResult> {
+  const selectedSet =
+    options?.scope === "selected" && options.selectedIds?.length
+      ? new Set(options.selectedIds)
+      : null;
+
   const previousSummaryIds = objects.filter(isSummarySticky).map((o) => o.id);
-  const contentObjects = objects.filter((o) => !isSummarySticky(o) && !o.hidden);
+  const contentObjects = objects.filter(
+    (o) => !isSummarySticky(o) && !o.hidden && (!selectedSet || selectedSet.has(o.id))
+  );
 
   const counts: Record<string, number> = {};
   const uniqueNotes: string[] = [];
@@ -651,7 +709,7 @@ export async function summarizeBoard(
   for (const o of contentObjects) {
     counts[o.type] = (counts[o.type] || 0) + 1;
     const txt = (o.text || "").trim().replace(/\s+/g, " ");
-    if (txt && (o.type === "sticky" || o.type === "text")) {
+    if (txt && (o.type === "sticky" || o.type === "text" || o.type === "rect")) {
       const key = txt.toLowerCase();
       if (!seenNotes.has(key)) {
         seenNotes.add(key);
@@ -664,23 +722,16 @@ export async function summarizeBoard(
   if (commentCount > 0) countParts.push(`${commentCount} comments`);
   const countsLine = countParts.length ? countParts.join(", ") : "empty";
 
-  // Try optional LLM summary first
   let mode: "llm" | "rule" = "rule";
   let highlights: string[] = [];
   let actionItems: string[] = [];
 
   if (uniqueNotes.length > 0) {
-    const llmSummary = await callOptionalLlmJson<{
-      highlights?: string[];
-      actionItems?: string[];
-    }>(
+    const llmSummary = await callOptionalLlmJson<{ highlights?: string[]; actionItems?: string[] }>(
       'Summarize whiteboard notes into strict JSON: {"highlights":["short bullet"],"actionItems":["concrete next step"]}. Max 5 highlights and 4 action items.',
-      JSON.stringify({ stats: countsLine, notes: uniqueNotes.slice(0, 25) })
+      JSON.stringify({ mode: options?.mode ?? "architecture", stats: countsLine, notes: uniqueNotes.slice(0, 25) })
     );
-    if (
-      Array.isArray(llmSummary?.highlights) &&
-      llmSummary.highlights.length > 0
-    ) {
+    if (Array.isArray(llmSummary?.highlights) && llmSummary.highlights.length > 0) {
       highlights = llmSummary.highlights.slice(0, 6).map((s) => `• ${String(s).trim()}`);
       actionItems = Array.isArray(llmSummary.actionItems)
         ? llmSummary.actionItems.slice(0, 5).map((s) => `☐ ${String(s).trim()}`)
@@ -691,12 +742,8 @@ export async function summarizeBoard(
 
   if (highlights.length === 0) {
     highlights = uniqueNotes.slice(0, 8).map((n) => `• ${n}`);
-    if (uniqueNotes.length > 8) {
-      highlights.push(`• ...and ${uniqueNotes.length - 8} more notes`);
-    }
-    if (highlights.length === 0) {
-      highlights.push("• Add sticky notes to generate highlights.");
-    }
+    if (uniqueNotes.length > 8) highlights.push(`• ...and ${uniqueNotes.length - 8} more notes`);
+    if (highlights.length === 0) highlights.push("• Add sticky notes to generate highlights.");
 
     const detectedActions = uniqueNotes
       .filter((n) => ACTION_REGEX.test(n))
@@ -705,15 +752,12 @@ export async function summarizeBoard(
     actionItems =
       detectedActions.length > 0
         ? detectedActions
-        : [
-            "☐ Group related items into themes",
-            "☐ Assign owners to top priorities",
-          ];
+        : ["☐ Group related items into themes", "☐ Assign owners to top priorities"];
   }
 
   const lines = [
     "📋 BOARD SUMMARY",
-    `Board: ${contentObjects.length} objects (${countsLine})`,
+    `Scope: ${selectedSet ? "Selected" : "Board"} (${contentObjects.length} objects · ${countsLine})`,
     "",
     "Key Notes:",
     ...highlights,
@@ -749,5 +793,7 @@ export async function summarizeBoard(
     deleteIds: previousSummaryIds,
     mode,
     summary: `Summary generated (${contentObjects.length} objects analyzed, ${mode})`,
+    highlights,
+    actionItems,
   };
 }
