@@ -34,6 +34,7 @@ import {
   Share2,
   LayoutGrid,
   SquarePen,
+  Undo2,
 } from "lucide-react";
 import StudioRibbon, { type AlignMode } from "./components/StudioRibbon";
 import StudioSidebar from "./components/StudioSidebar";
@@ -104,12 +105,24 @@ interface DragState {
 type AiMode = "architecture" | "sequence" | "retro" | "risk" | "actions";
 type AiScope = "board" | "selected";
 type LayoutPreset = "auto" | "horizontal" | "swimlanes" | "radial";
+type ConnectorRouting = "curved" | "orthogonal";
 
 interface AiSummaryCard {
   title: string;
   highlights: string[];
   actions: string[];
   createdAt: string;
+}
+
+interface AiUndoSnapshot {
+  id: string;
+  task: "cluster" | "diagram" | "summary";
+  mode: AiMode;
+  prompt: string;
+  createdAt: string;
+  previousObjects: Record<string, BoardObject>;
+  addedCount: number;
+  removedCount: number;
 }
 
 const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
@@ -189,10 +202,13 @@ export default function App() {
   const [aiMode, setAiMode] = useState<AiMode>("architecture");
   const [aiScope, setAiScope] = useState<AiScope>("board");
   const [layoutPreset, setLayoutPreset] = useState<LayoutPreset>("auto");
+  const [connectorRouting, setConnectorRouting] = useState<ConnectorRouting>("curved");
+  const [replacePreviousAiDiagram, setReplacePreviousAiDiagram] = useState(false);
   const [checkpointBeforeAi, setCheckpointBeforeAi] = useState(true);
   const [aiJob, setAiJob] = useState<AiJobStatus | null>(null);
   const [aiSummary, setAiSummary] = useState<AiSummaryCard | null>(null);
   const [lastAiRequest, setLastAiRequest] = useState<{ task: "cluster" | "diagram" | "summary"; prompt: string } | null>(null);
+  const [aiUndoStack, setAiUndoStack] = useState<AiUndoSnapshot[]>([]);
   const [aiLogs, setAiLogs] = useState<AiLogEntry[]>([
     { id: "init", time: "Ready", text: "AI Facilitator connected to Yjs CRDT transaction queue.", kind: "info" },
   ]);
@@ -213,6 +229,12 @@ export default function App() {
   const seenMentionsRef = useRef<Set<string>>(new Set());
   const aiPollRef = useRef<number | null>(null);
   const aiAbortRef = useRef<AbortController | null>(null);
+  const pendingAiSnapshotRef = useRef<{
+    task: "cluster" | "diagram" | "summary";
+    mode: AiMode;
+    prompt: string;
+    previousObjects: Record<string, BoardObject>;
+  } | null>(null);
 
   const canEdit = role === "owner" || role === "editor";
   const canComment = role === "owner" || role === "editor" || role === "commenter";
@@ -257,6 +279,15 @@ export default function App() {
   const pushAiLog = (text: string, kind: "info" | "done" | "error" = "info") => {
     const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
     setAiLogs((prev) => [{ id: crypto.randomUUID(), time, text, kind }, ...prev].slice(0, 16));
+  };
+
+  const buildConnectorPath = (sx: number, sy: number, ex: number, ey: number) => {
+    if (connectorRouting === "orthogonal") {
+      const mx = (sx + ex) / 2;
+      return `M ${sx} ${sy} L ${mx} ${sy} L ${mx} ${ey} L ${ex} ${ey}`;
+    }
+    const mx = (sx + ex) / 2;
+    return `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ey}, ${ex} ${ey}`;
   };
 
   useEffect(() => {
@@ -1350,6 +1381,38 @@ export default function App() {
     setTimeout(zoomToFit, 80);
   };
 
+  const captureBoardObjectsMap = (): Record<string, BoardObject> => {
+    const yObjects = docRef.current?.getMap<BoardObject>("objects");
+    const snapshot: Record<string, BoardObject> = {};
+    if (!yObjects) return snapshot;
+    yObjects.forEach((val, key) => {
+      snapshot[key] = structuredClone(val);
+    });
+    return snapshot;
+  };
+
+  const undoLastAiRun = () => {
+    const yObjects = docRef.current?.getMap<BoardObject>("objects");
+    const last = aiUndoStack[0];
+    if (!docRef.current || !yObjects || !last) return;
+
+    const prevKeys = new Set(Object.keys(last.previousObjects));
+    const currentKeys = Array.from(yObjects.keys());
+
+    docRef.current.transact(() => {
+      currentKeys.forEach((id) => {
+        if (!prevKeys.has(id)) yObjects.delete(id);
+      });
+      Object.entries(last.previousObjects).forEach(([id, obj]) => {
+        yObjects.set(id, obj);
+      });
+    });
+
+    setAiUndoStack((prev) => prev.slice(1));
+    setSelectedIds([]);
+    pushAiLog(`Undid AI ${last.task} (${last.mode}) — restored ${prevKeys.size} objects.`, "info");
+  };
+
   const cancelAiJob = () => {
     if (aiPollRef.current !== null) {
       window.clearInterval(aiPollRef.current);
@@ -1357,6 +1420,7 @@ export default function App() {
     }
     aiAbortRef.current?.abort();
     aiAbortRef.current = null;
+    pendingAiSnapshotRef.current = null;
     setAiJob((prev) => (prev ? { ...prev, status: "error", message: "Cancelled by user." } : null));
     pushAiLog("Cancelled active AI job.", "info");
   };
@@ -1406,7 +1470,27 @@ export default function App() {
       await createCheckpoint(`Before AI: ${task}`);
     }
 
+    const beforeMap = captureBoardObjectsMap();
     const effectiveScope: AiScope = aiScope === "selected" && selectedIds.length > 0 ? "selected" : "board";
+
+    if (replacePreviousAiDiagram && task === "diagram" && aiUndoStack[0]?.task === "diagram" && docRef.current) {
+      const yObjects = docRef.current.getMap<BoardObject>("objects");
+      const prevKeys = new Set(Object.keys(aiUndoStack[0].previousObjects));
+      const currentKeys = Array.from(yObjects.keys());
+      docRef.current.transact(() => {
+        currentKeys.forEach((id) => {
+          if (!prevKeys.has(id)) yObjects.delete(id);
+        });
+      });
+    }
+
+    pendingAiSnapshotRef.current = {
+      task,
+      mode: aiMode,
+      prompt: promptToSend,
+      previousObjects: beforeMap,
+    };
+
     const scopedPrompt = `[mode=${aiMode}; scope=${effectiveScope}; layout=${layoutPreset}; selectedIds=${selectedIds.join(",")}] ${promptToSend}`;
 
     pushAiLog(`Queued AI ${task} (${aiMode}, ${effectiveScope}): "${promptToSend.slice(0, 44)}"`, "info");
@@ -1428,6 +1512,7 @@ export default function App() {
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: "Failed to start AI job" }));
+        pendingAiSnapshotRef.current = null;
         setAiJob({ id: "err", task, status: "error", progress: 100, message: err.error || "Request failed" });
         pushAiLog(`Error: ${err.error || "Request failed"}`, "error");
         return;
@@ -1450,6 +1535,28 @@ export default function App() {
             if (aiPollRef.current !== null) window.clearInterval(aiPollRef.current);
             aiPollRef.current = null;
             pushAiLog(job.message, "done");
+
+            const pending = pendingAiSnapshotRef.current;
+            pendingAiSnapshotRef.current = null;
+            if (pending && task !== "summary") {
+              const afterMap = captureBoardObjectsMap();
+              const prevKeys = new Set(Object.keys(pending.previousObjects));
+              const afterKeys = new Set(Object.keys(afterMap));
+              const addedCount = Array.from(afterKeys).filter((k) => !prevKeys.has(k)).length;
+              const removedCount = Array.from(prevKeys).filter((k) => !afterKeys.has(k)).length;
+              const snapEntry: AiUndoSnapshot = {
+                id: crypto.randomUUID(),
+                task: pending.task,
+                mode: pending.mode,
+                prompt: pending.prompt,
+                createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+                previousObjects: pending.previousObjects,
+                addedCount,
+                removedCount,
+              };
+              setAiUndoStack((prev) => [snapEntry, ...prev].slice(0, 8));
+            }
+
             if (task === "summary") {
               const scopeItems =
                 effectiveScope === "selected"
@@ -1462,6 +1569,7 @@ export default function App() {
           } else if (job.status === "error") {
             if (aiPollRef.current !== null) window.clearInterval(aiPollRef.current);
             aiPollRef.current = null;
+            pendingAiSnapshotRef.current = null;
             pushAiLog(job.message, "error");
           }
         } catch {
@@ -1471,6 +1579,7 @@ export default function App() {
       }, 250);
     } catch (err) {
       if ((err as Error)?.name === "AbortError") return;
+      pendingAiSnapshotRef.current = null;
       setAiJob({ id: "err", task, status: "error", progress: 100, message: "Network error" });
       pushAiLog("Network error calling AI endpoint", "error");
     }
@@ -2098,6 +2207,7 @@ export default function App() {
       { id: "share", label: "Share Board & Manage Members", action: () => setShareOpen(true) },
       { id: "present", label: "Enter Presentation Mode", action: () => { setPresentMode(true); setTimeout(zoomToFit, 50); } },
       { id: "history", label: "Open Version History (Auto-saved)", action: () => { setHistoryOpen(true); fetchVersions(); } },
+      { id: "undo-ai", label: "Undo Last AI Diagram / Action", action: undoLastAiRun, disabled: !canEdit || aiUndoStack.length === 0 },
       { id: "group", label: "Group Selection (Ctrl+G)", action: groupSelected, disabled: !canEdit || selectedIds.length < 2 },
       { id: "ungroup", label: "Ungroup Selection (Ctrl+Shift+G)", action: ungroupSelected, disabled: !canEdit || selectedIds.length === 0 },
       { id: "clear", label: "Clear / Reset Entire Board", action: clearBoard, disabled: !canEdit },
@@ -2119,7 +2229,7 @@ export default function App() {
     if (!cmdQuery.trim()) return list;
     const q = cmdQuery.toLowerCase();
     return list.filter((c) => c.label.toLowerCase().includes(q));
-  }, [darkMode, snapToGrid, canEdit, cmdQuery, allVisibleBoxes, selectedIds.length, layoutPreset]);
+  }, [darkMode, snapToGrid, canEdit, cmdQuery, allVisibleBoxes, selectedIds.length, layoutPreset, aiUndoStack.length]);
 
   const minimap = useMemo(() => {
     const W = 152;
@@ -2911,13 +3021,44 @@ export default function App() {
 
       {/* AI Facilitator Studio Drawer */}
       {aiOpen && canEdit && !presentMode && (
-        <div onMouseDown={(e) => e.stopPropagation()} className={`fixed top-[104px] right-4 bottom-16 z-30 w-80 backdrop-blur-md rounded-2xl shadow-2xl border p-4 flex flex-col gap-3 ${panelClass}`}>
-          <div className="flex items-center justify-between border-b border-slate-500/20 pb-2">
-            <div className="flex items-center gap-2 font-bold text-sm">
-              <Sparkles size={16} className="text-indigo-500" /> AI Facilitator Studio
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className={`fixed top-[104px] right-3 bottom-16 z-30 w-80 max-w-[calc(100vw-2rem)] backdrop-blur-md rounded-2xl shadow-2xl border p-4 flex flex-col gap-3 ${panelClass}`}
+        >
+          <div className="flex items-center justify-between border-b border-slate-500/20 pb-2 gap-1.5">
+            <div className="flex items-center gap-1.5 font-bold text-sm min-w-0">
+              <Sparkles size={15} className="text-indigo-500 shrink-0" />
+              <span className="truncate">AI Facilitator Studio</span>
             </div>
-            <button onClick={() => setAiOpen(false)} className="opacity-50 hover:opacity-100"><X size={16} /></button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={undoLastAiRun}
+                disabled={aiUndoStack.length === 0}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-500/30 text-[10px] font-semibold hover:bg-indigo-500/15 disabled:opacity-35"
+                title={
+                  aiUndoStack[0]
+                    ? `Undo ${aiUndoStack[0].task} (+${aiUndoStack[0].addedCount}/-${aiUndoStack[0].removedCount} at ${aiUndoStack[0].createdAt})`
+                    : "No AI diagram runs to undo"
+                }
+              >
+                <Undo2 size={11} /> Undo AI ({aiUndoStack.length})
+              </button>
+              <button onClick={() => setAiOpen(false)} className="opacity-50 hover:opacity-100 p-0.5"><X size={16} /></button>
+            </div>
           </div>
+
+          {/* Last AI Diff Pill */}
+          {aiUndoStack[0] && (
+            <div className="flex items-center justify-between px-2.5 py-1 rounded-lg bg-indigo-500/10 border border-indigo-500/20 text-[10px]">
+              <span className="truncate font-medium">
+                Last: {aiUndoStack[0].task} ({aiUndoStack[0].mode}) · +{aiUndoStack[0].addedCount} / -{aiUndoStack[0].removedCount}
+              </span>
+              <button type="button" onClick={undoLastAiRun} className="text-indigo-400 hover:underline font-semibold shrink-0 ml-2">
+                Revert
+              </button>
+            </div>
+          )}
 
           {/* Mode + Scope */}
           <div className="grid grid-cols-2 gap-1.5">
@@ -2948,7 +3089,7 @@ export default function App() {
             </label>
           </div>
 
-          {/* Layout Preset + Auto-Checkpoint */}
+          {/* Layout Preset + Auto-Layout */}
           <div className="flex items-center gap-1.5">
             <select
               value={layoutPreset}
@@ -2968,6 +3109,27 @@ export default function App() {
             >
               <Wand2 size={13} /> Layout
             </button>
+          </div>
+
+          {/* Edge Routing + Replace on Re-run */}
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <label className="flex items-center gap-1.5 opacity-85 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={replacePreviousAiDiagram}
+                onChange={(e) => setReplacePreviousAiDiagram(e.target.checked)}
+                className="accent-indigo-600 rounded"
+              />
+              Replace on re-run
+            </label>
+            <select
+              value={connectorRouting}
+              onChange={(e) => setConnectorRouting(e.target.value as ConnectorRouting)}
+              className={`px-2 py-1 rounded-lg border text-[10px] outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+            >
+              <option value="curved">Edges: Curved</option>
+              <option value="orthogonal">Edges: Orthogonal</option>
+            </select>
           </div>
 
           <label className="flex items-center gap-2 text-[11px] opacity-80 cursor-pointer">
@@ -2996,6 +3158,20 @@ export default function App() {
                 <Send size={14} />
               </button>
             </div>
+          </div>
+
+          {/* Prompt Enhancers */}
+          <div className="flex flex-wrap gap-1">
+            {["+ Auth & RBAC", "+ Redis Cache", "+ Retry / DLQ", "+ Metrics"].map((addon) => (
+              <button
+                key={addon}
+                type="button"
+                onClick={() => setAiPrompt((p) => (p.includes(addon) ? p : `${p} ${addon}`))}
+                className={`px-2 py-0.5 rounded-md border text-[10px] hover:border-indigo-500 ${darkMode ? "bg-slate-800/80 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+              >
+                {addon}
+              </button>
+            ))}
           </div>
 
           {/* Preset Chips */}
@@ -3099,7 +3275,7 @@ export default function App() {
                     : "border-slate-500/20 bg-slate-500/5"
                 }`}
               >
-                <span className="opacity-50 font-mono mr-1.5">{log.time}</span>
+                <span className="opacity-75 font-mono mr-1.5">{log.time}</span>
                 <span>{log.text}</span>
               </div>
             ))}
@@ -3179,7 +3355,7 @@ export default function App() {
         {/* Layer 1: Frames */}
         <div className="pointer-events-auto">{visibleFrames.map(renderNode)}</div>
 
-        {/* Layer 2: Dynamic Curved SVG Connectors + Freehand Strokes + Live Preview + Alignment Guides */}
+        {/* Layer 2: Dynamic SVG Connectors + Freehand Strokes + Live Preview + Alignment Guides */}
         <svg className="absolute top-0 left-0 overflow-visible pointer-events-none" width={1} height={1}>
           <defs>
             <marker id="mirro-arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
@@ -3206,7 +3382,7 @@ export default function App() {
               const end = getEdgeAnchor(b, a.x + a.w / 2, a.y + a.h / 2);
               mx = (start.x + end.x) / 2;
               my = (start.y + end.y) / 2;
-              d = `M ${start.x} ${start.y} C ${mx} ${start.y}, ${mx} ${end.y}, ${end.x} ${end.y}`;
+              d = buildConnectorPath(start.x, start.y, end.x, end.y);
             } else {
               const y = c.y + (c.h || 4) / 2;
               mx = c.x + Math.max(12, c.w) / 2;
@@ -3326,7 +3502,7 @@ export default function App() {
 
           {arrowPreview && (
             <path
-              d={`M ${arrowPreview.x1} ${arrowPreview.y1} C ${(arrowPreview.x1 + arrowPreview.x2) / 2} ${arrowPreview.y1}, ${(arrowPreview.x1 + arrowPreview.x2) / 2} ${arrowPreview.y2}, ${arrowPreview.x2} ${arrowPreview.y2}`}
+              d={buildConnectorPath(arrowPreview.x1, arrowPreview.y1, arrowPreview.x2, arrowPreview.y2)}
               fill="none"
               stroke="#6366F1"
               strokeWidth={2.5}
