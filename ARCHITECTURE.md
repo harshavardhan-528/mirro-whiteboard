@@ -35,3 +35,8 @@ Long-running AI actions (`cluster`, `diagram`, `summary`) run asynchronously so 
 2. The server processes the task (`clusterStickies`, `textToDiagram`, or `summarizeBoard`) while updating job progress (`queued` -> `running` -> `done`).
 3. The client polls `GET /api/boards/:board_id/ai/:job_id` to render live progress.
 4. On completion, all resulting objects are committed as one CRDT transaction and broadcast to every connected client.
+## Persistence, AI Undo & Production Topology
+- PostgreSQL stores board state, comments, async AI jobs, and `board_versions` snapshots (`DATABASE_URL`).
+- Yjs CRDT sync over `/ws?boardId=...&token=...` pairs with `y-indexeddb` for offline edits and reconnect merges.
+- AI facilitator (`cluster`, `diagram`, `summary`) supports client-side **Undo AI** rollback alongside `rule` fallback mode when LLM vars are unset.
+- Production runs on Render (`mirro-server-kom0`) with `ALLOWED_ORIGINS` locked to Vercel (`mirro-whiteboard-woad.vercel.app`) and a 10-minute keep-alive ping.
