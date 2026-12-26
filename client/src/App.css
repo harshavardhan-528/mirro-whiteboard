@@ -1,3 +1,4 @@
+/* Starter Vite utility rules (kept for compatibility) */
 .counter {
   font-size: 16px;
   padding: 5px 10px;
@@ -180,5 +181,62 @@
   &::after {
     right: 0;
     border-right-color: var(--border);
+  }
+}
+
+/* Mirro Studio UI & Canvas Polish */
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.mirro-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.mirro-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mirro-scroll::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 9999px;
+}
+
+.mirro-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.6);
+}
+
+.mirro-canvas-select {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.mirro-ai-drawer {
+  animation: mirroFadeSlideIn 140ms ease-out;
+}
+
+@keyframes mirroFadeSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media print {
+  header,
+  aside,
+  .mirro-ai-drawer,
+  .fixed {
+    display: none !important;
   }
 }

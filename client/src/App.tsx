@@ -82,7 +82,7 @@ interface ContextMenuState {
 }
 
 interface DragState {
-  mode: "pan" | "move" | "resize" | "marquee" | "rotate" | "arrow";
+  mode: "pan" | "move" | "resize" | "marquee" | "rotate" | "arrow" | "erase";
   startX: number;
   startY: number;
   origPanX?: number;
@@ -130,6 +130,48 @@ const HIGHLIGHTER_COLOR = "#FACC15";
 const HIGHLIGHTER_WIDTH = 18;
 const HIGHLIGHTER_OPACITY = 0.35;
 const PEN_WIDTH = 3;
+
+const splitStrokePoints = (points: Point2D[], center: Point2D, radius: number): Point2D[][] => {
+  if (points.length === 0) return [];
+  if (points.length === 1) {
+    return Math.hypot(points[0].x - center.x, points[0].y - center.y) <= radius ? [] : [points];
+  }
+
+  const segments: Point2D[][] = [];
+  let current: Point2D[] = [];
+
+  for (let i = 0; i < points.length; i++) {
+    const pt = points[i];
+    const prev = i > 0 ? points[i - 1] : pt;
+    const hit =
+      i === 0
+        ? Math.hypot(pt.x - center.x, pt.y - center.y) <= radius
+        : distanceToSegment(center, prev, pt) <= radius;
+
+    if (hit) {
+      if (current.length >= 2) segments.push(current);
+      current = [];
+    } else {
+      current.push(pt);
+    }
+  }
+
+  if (current.length >= 2) segments.push(current);
+  return segments;
+};
+
+const computeStrokeBounds = (points: Point2D[]) => {
+  const xs = points.map((p) => p.x);
+  const ys = points.map((p) => p.y);
+  const minX = Math.min(...xs);
+  const minY = Math.min(...ys);
+  return {
+    x: minX,
+    y: minY,
+    w: Math.max(4, Math.max(...xs) - minX),
+    h: Math.max(4, Math.max(...ys) - minY),
+  };
+};
 
 export default function App() {
   const [boardId, setBoardId] = useState("");
@@ -198,6 +240,8 @@ export default function App() {
 
   // Upgraded AI Facilitator state
   const [aiOpen, setAiOpen] = useState(false);
+  const [aiOptionsOpen, setAiOptionsOpen] = useState(false);
+  const [aiLogOpen, setAiLogOpen] = useState(false);
   const [aiPrompt, setAiPrompt] = useState("Client -> API Gateway -> Redis -> PostgreSQL");
   const [aiMode, setAiMode] = useState<AiMode>("architecture");
   const [aiScope, setAiScope] = useState<AiScope>("board");
@@ -755,19 +799,13 @@ export default function App() {
     }
     const pts = draftStroke.points;
     if (pts.length >= 1) {
-      const xs = pts.map((p) => p.x);
-      const ys = pts.map((p) => p.y);
-      const minX = Math.min(...xs);
-      const minY = Math.min(...ys);
+      const bounds = computeStrokeBounds(pts);
       const maxZ = objects.reduce((m, o) => Math.max(m, o.zIndex || 0), 1);
       const id = crypto.randomUUID();
       const strokeObj: BoardObject = {
         id,
         type: "stroke",
-        x: minX,
-        y: minY,
-        w: Math.max(4, Math.max(...xs) - minX),
-        h: Math.max(4, Math.max(...ys) - minY),
+        ...bounds,
         text: "Stroke",
         color: "transparent",
         strokeColor: draftStroke.color,
@@ -1136,27 +1174,49 @@ export default function App() {
     return false;
   };
 
+  // Partial / segment eraser for freehand strokes + object delete for non-frame targets
   const eraseAtWorldPoint = (pt: Point2D, hitTargetId?: string) => {
     if (!canEdit || !docRef.current) return;
     const yObjects = docRef.current.getMap<BoardObject>("objects");
     const radius = 14 / zoom;
     const toDelete: string[] = [];
+    const toUpsert: BoardObject[] = [];
+    let maxZ = objects.reduce((m, o) => Math.max(m, o.zIndex || 0), 1);
 
     for (const [id, obj] of yObjects.entries()) {
       if (obj.locked || obj.hidden) continue;
       if (obj.type === "stroke" && obj.points?.length) {
-        const hit =
-          obj.points.length === 1
-            ? Math.hypot(pt.x - obj.points[0].x, pt.y - obj.points[0].y) <= radius
-            : obj.points.some((p, i) => i > 0 && distanceToSegment(pt, obj.points![i - 1], p) <= radius);
-        if (hit) toDelete.push(id);
+        const segments = splitStrokePoints(obj.points, pt, radius);
+        const unchanged = segments.length === 1 && segments[0].length === obj.points.length;
+        if (unchanged) continue;
+
+        if (segments.length === 0) {
+          toDelete.push(id);
+        } else {
+          const firstBounds = computeStrokeBounds(segments[0]);
+          toUpsert.push({ ...obj, ...firstBounds, points: segments[0] });
+          for (let i = 1; i < segments.length; i++) {
+            maxZ += 1;
+            const segBounds = computeStrokeBounds(segments[i]);
+            toUpsert.push({
+              ...obj,
+              id: crypto.randomUUID(),
+              ...segBounds,
+              points: segments[i],
+              zIndex: maxZ,
+            });
+          }
+        }
       } else if (hitTargetId && id === hitTargetId && obj.type !== "frame") {
         toDelete.push(id);
       }
     }
 
-    if (toDelete.length > 0) {
-      docRef.current.transact(() => toDelete.forEach((id) => yObjects.delete(id)));
+    if (toDelete.length > 0 || toUpsert.length > 0) {
+      docRef.current.transact(() => {
+        toDelete.forEach((id) => yObjects.delete(id));
+        toUpsert.forEach((nextObj) => yObjects.set(nextObj.id, nextObj));
+      });
     }
   };
 
@@ -1722,7 +1782,7 @@ export default function App() {
     }
 
     if (tool === "eraser" && canEdit) {
-      dragRef.current = { mode: "marquee", startX: e.clientX, startY: e.clientY };
+      dragRef.current = { mode: "erase", startX: e.clientX, startY: e.clientY };
       eraseAtWorldPoint(toWorld(e.clientX, e.clientY));
       return;
     }
@@ -1760,6 +1820,7 @@ export default function App() {
     setContextMenu(null);
 
     if (tool === "eraser" && canEdit && !obj.locked) {
+      dragRef.current = { mode: "erase", startX: e.clientX, startY: e.clientY };
       eraseAtWorldPoint(toWorld(e.clientX, e.clientY), obj.id);
       return;
     }
@@ -1841,7 +1902,7 @@ export default function App() {
     const drag = dragRef.current;
     if (!drag) return;
 
-    if (tool === "eraser" && canEdit) {
+    if (tool === "eraser" && canEdit && drag.mode === "erase") {
       eraseAtWorldPoint(toWorld(e.clientX, e.clientY));
       return;
     }
@@ -2499,7 +2560,7 @@ export default function App() {
 
   return (
     <div
-      className={`relative w-screen h-screen overflow-hidden select-none transition-colors duration-200 ${
+      className={`relative w-screen h-screen overflow-hidden select-none mirro-canvas-select transition-colors duration-200 ${
         darkMode ? "bg-slate-950 text-slate-100" : "bg-[#F4F6FA] text-slate-800"
       }`}
       onMouseDown={handleCanvasMouseDown}
@@ -2630,7 +2691,11 @@ export default function App() {
             {canEdit && (
               <button
                 onClick={clearBoard}
-                className="px-2.5 py-1.5 rounded-lg border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 text-red-500 text-[11px] font-semibold transition"
+                className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition ${
+                  darkMode
+                    ? "border-slate-700 text-slate-300 hover:border-red-500/50 hover:text-red-400"
+                    : "border-slate-200 text-slate-600 hover:border-red-500/40 hover:text-red-600"
+                }`}
                 title="Clear board (auto-saves snapshot)"
               >
                 Clear
@@ -2674,7 +2739,7 @@ export default function App() {
                   {notifications.length === 0 ? (
                     <p className="text-[11px] opacity-60 py-4 text-center">No mentions yet. Type <strong>@owner</strong> in a comment.</p>
                   ) : (
-                    <div className="max-h-60 overflow-y-auto flex flex-col gap-1.5">
+                    <div className="max-h-60 overflow-y-auto mirro-scroll flex flex-col gap-1.5">
                       {notifications.map((n) => (
                         <button
                           key={n.id}
@@ -2807,7 +2872,7 @@ export default function App() {
             ? "Freehand Pen active — drag on canvas to sketch (Esc or V to exit)"
             : tool === "highlighter"
             ? "Highlighter active — drag over notes or diagrams (Esc, V, or Shift+H to exit)"
-            : "Eraser active — drag across strokes or click objects to remove"}
+            : "Partial Eraser active — drag across strokes to carve segments or click objects"}
         </div>
       )}
 
@@ -2964,7 +3029,7 @@ export default function App() {
             {versions.length === 0 ? (
               <p className="text-xs opacity-60 py-6 text-center">No snapshots yet. Changes auto-save automatically.</p>
             ) : (
-              <div className="max-h-72 overflow-y-auto flex flex-col gap-2">
+              <div className="max-h-72 overflow-y-auto mirro-scroll flex flex-col gap-2">
                 {versions.map((v) => (
                   <div key={v.id} className={`flex items-center justify-between p-3 rounded-xl border ${darkMode ? "bg-slate-800/80 border-slate-700" : "bg-slate-50 border-slate-200"}`}>
                     <div className="min-w-0">
@@ -3004,7 +3069,7 @@ export default function App() {
               />
               <button onClick={() => setCmdOpen(false)} className="opacity-50 hover:opacity-100"><X size={16} /></button>
             </div>
-            <div className="max-h-72 overflow-y-auto p-1.5">
+            <div className="max-h-72 overflow-y-auto mirro-scroll p-1.5">
               {commands.map((c) => (
                 <button
                   key={c.id}
@@ -3019,16 +3084,17 @@ export default function App() {
         </div>
       )}
 
-      {/* AI Facilitator Studio Drawer */}
+      {/* Streamlined AI Facilitator Studio Drawer */}
       {aiOpen && canEdit && !presentMode && (
         <div
           onMouseDown={(e) => e.stopPropagation()}
-          className={`fixed top-[104px] right-3 bottom-16 z-30 w-80 max-w-[calc(100vw-2rem)] backdrop-blur-md rounded-2xl shadow-2xl border p-4 flex flex-col gap-3 ${panelClass}`}
+          className={`mirro-ai-drawer fixed top-[104px] right-3 bottom-16 z-30 w-80 max-w-[calc(100vw-2rem)] backdrop-blur-md rounded-2xl shadow-2xl border p-3.5 flex flex-col gap-2.5 overflow-y-auto mirro-scroll ${panelClass}`}
         >
+          {/* Header */}
           <div className="flex items-center justify-between border-b border-slate-500/20 pb-2 gap-1.5">
             <div className="flex items-center gap-1.5 font-bold text-sm min-w-0">
               <Sparkles size={15} className="text-indigo-500 shrink-0" />
-              <span className="truncate">AI Facilitator Studio</span>
+              <span className="truncate">AI Studio</span>
             </div>
             <div className="flex items-center gap-1 shrink-0">
               <button
@@ -3038,201 +3104,217 @@ export default function App() {
                 className="flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-500/30 text-[10px] font-semibold hover:bg-indigo-500/15 disabled:opacity-35"
                 title={
                   aiUndoStack[0]
-                    ? `Undo ${aiUndoStack[0].task} (+${aiUndoStack[0].addedCount}/-${aiUndoStack[0].removedCount} at ${aiUndoStack[0].createdAt})`
-                    : "No AI diagram runs to undo"
+                    ? `Undo ${aiUndoStack[0].task} (+${aiUndoStack[0].addedCount}/-${aiUndoStack[0].removedCount})`
+                    : "No AI runs to undo"
                 }
               >
-                <Undo2 size={11} /> Undo AI ({aiUndoStack.length})
+                <Undo2 size={11} /> Undo ({aiUndoStack.length})
               </button>
-              <button onClick={() => setAiOpen(false)} className="opacity-50 hover:opacity-100 p-0.5"><X size={16} /></button>
+              <button onClick={() => setAiOpen(false)} className="opacity-50 hover:opacity-100 p-0.5">
+                <X size={16} />
+              </button>
             </div>
           </div>
 
-          {/* Last AI Diff Pill */}
-          {aiUndoStack[0] && (
-            <div className="flex items-center justify-between px-2.5 py-1 rounded-lg bg-indigo-500/10 border border-indigo-500/20 text-[10px]">
-              <span className="truncate font-medium">
-                Last: {aiUndoStack[0].task} ({aiUndoStack[0].mode}) · +{aiUndoStack[0].addedCount} / -{aiUndoStack[0].removedCount}
-              </span>
-              <button type="button" onClick={undoLastAiRun} className="text-indigo-400 hover:underline font-semibold shrink-0 ml-2">
-                Revert
-              </button>
-            </div>
-          )}
-
-          {/* Mode + Scope */}
-          <div className="grid grid-cols-2 gap-1.5">
-            <label className="flex flex-col gap-1 text-[10px] font-semibold opacity-75">
-              Mode
-              <select
-                value={aiMode}
-                onChange={(e) => setAiMode(e.target.value as AiMode)}
-                className={`px-2 py-1.5 rounded-lg border text-[11px] outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
-              >
-                <option value="architecture">Architecture</option>
-                <option value="sequence">Sequence / API</option>
-                <option value="retro">Sprint Retro</option>
-                <option value="risk">Risk Audit</option>
-                <option value="actions">Action Items</option>
-              </select>
-            </label>
-            <label className="flex flex-col gap-1 text-[10px] font-semibold opacity-75">
-              Scope
-              <select
-                value={aiScope}
-                onChange={(e) => setAiScope(e.target.value as AiScope)}
-                className={`px-2 py-1.5 rounded-lg border text-[11px] outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
-              >
-                <option value="board">Whole Board</option>
-                <option value="selected">Selected ({selectedIds.length})</option>
-              </select>
-            </label>
-          </div>
-
-          {/* Layout Preset + Auto-Layout */}
-          <div className="flex items-center gap-1.5">
-            <select
-              value={layoutPreset}
-              onChange={(e) => setLayoutPreset(e.target.value as LayoutPreset)}
-              className={`flex-1 px-2 py-1.5 rounded-xl border text-[11px] font-medium outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
-              title="Layout preset for Auto-Layout & AI diagrams"
+          {/* Multi-line Prompt + Primary Generate */}
+          <div className="relative flex flex-col gap-1.5">
+            <textarea
+              rows={3}
+              value={aiPrompt}
+              onChange={(e) => setAiPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  runAiTask("diagram");
+                }
+              }}
+              placeholder="Describe a diagram or workflow (Enter to generate, Shift+Enter for newline)"
+              className={`w-full pr-10 px-2.5 py-2 rounded-xl border text-xs resize-none outline-none focus:ring-2 focus:ring-indigo-500 ${
+                darkMode ? "bg-slate-800 border-slate-700" : "bg-white border-slate-300"
+              }`}
+            />
+            <button
+              type="button"
+              onClick={() => runAiTask("diagram")}
+              className="absolute bottom-2 right-2 p-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow"
+              title="Generate diagram"
             >
-              <option value="auto">Layout: Grid</option>
-              <option value="horizontal">Layout: Pipeline</option>
-              <option value="swimlanes">Layout: Swimlanes</option>
-              <option value="radial">Layout: Radial</option>
-            </select>
+              <Send size={13} />
+            </button>
+          </div>
+
+          {/* Compact Presets + Secondary Layout */}
+          <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap gap-1 flex-1">
+              {[
+                { label: "SaaS", prompt: "Browser -> CDN -> API Gateway -> Redis -> Postgres" },
+                { label: "ML", prompt: "Data Ingest -> Feature Store -> Train -> Eval -> Deploy" },
+                { label: "Auth", prompt: "User -> Login -> JWT Issuer -> RBAC Middleware -> API" },
+              ].map((chip) => (
+                <button
+                  key={chip.label}
+                  type="button"
+                  onClick={() => {
+                    setAiPrompt(chip.prompt);
+                    runAiTask("diagram", chip.prompt);
+                  }}
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-medium border hover:border-indigo-500 ${
+                    darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-100 border-slate-200"
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               onClick={() => autoLayoutBoard(layoutPreset)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow shrink-0"
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium shrink-0 ${
+                darkMode ? "border-slate-700 hover:bg-slate-800" : "border-slate-300 hover:bg-slate-100"
+              }`}
             >
-              <Wand2 size={13} /> Layout
+              <Wand2 size={12} /> Layout
             </button>
           </div>
 
-          {/* Edge Routing + Replace on Re-run */}
-          <div className="flex items-center justify-between gap-2 text-[11px]">
-            <label className="flex items-center gap-1.5 opacity-85 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={replacePreviousAiDiagram}
-                onChange={(e) => setReplacePreviousAiDiagram(e.target.checked)}
-                className="accent-indigo-600 rounded"
-              />
-              Replace on re-run
-            </label>
-            <select
-              value={connectorRouting}
-              onChange={(e) => setConnectorRouting(e.target.value as ConnectorRouting)}
-              className={`px-2 py-1 rounded-lg border text-[10px] outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+          {/* Quick AI Actions */}
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => runAiTask("cluster")}
+              className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-xl text-xs font-medium border ${
+                darkMode ? "bg-slate-800/80 border-slate-700 hover:bg-slate-800" : "bg-slate-50 border-slate-200 hover:bg-slate-100"
+              }`}
             >
-              <option value="curved">Edges: Curved</option>
-              <option value="orthogonal">Edges: Orthogonal</option>
-            </select>
-          </div>
-
-          <label className="flex items-center gap-2 text-[11px] opacity-80 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={checkpointBeforeAi}
-              onChange={(e) => setCheckpointBeforeAi(e.target.checked)}
-              className="accent-indigo-600 rounded"
-            />
-            Save safety checkpoint before AI edits
-          </label>
-
-          {/* Prompt Input */}
-          <div className="flex flex-col gap-1.5">
-            <label className="text-[11px] font-semibold opacity-70">Describe a diagram or workflow</label>
-            <div className="flex gap-1.5">
-              <input
-                type="text"
-                value={aiPrompt}
-                onChange={(e) => setAiPrompt(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && runAiTask("diagram")}
-                placeholder="Client -> Gateway -> DB"
-                className={`flex-1 px-2.5 py-2 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-indigo-500 ${darkMode ? "bg-slate-800 border-slate-600" : "bg-white border-slate-300"}`}
-              />
-              <button onClick={() => runAiTask("diagram")} className="p-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white" title="Generate diagram">
-                <Send size={14} />
-              </button>
-            </div>
-          </div>
-
-          {/* Prompt Enhancers */}
-          <div className="flex flex-wrap gap-1">
-            {["+ Auth & RBAC", "+ Redis Cache", "+ Retry / DLQ", "+ Metrics"].map((addon) => (
-              <button
-                key={addon}
-                type="button"
-                onClick={() => setAiPrompt((p) => (p.includes(addon) ? p : `${p} ${addon}`))}
-                className={`px-2 py-0.5 rounded-md border text-[10px] hover:border-indigo-500 ${darkMode ? "bg-slate-800/80 border-slate-700" : "bg-slate-50 border-slate-200"}`}
-              >
-                {addon}
-              </button>
-            ))}
-          </div>
-
-          {/* Preset Chips */}
-          <div className="flex flex-wrap gap-1.5">
-            {[
-              { label: "SaaS Backend", prompt: "Browser -> CDN -> API Gateway -> Redis -> Postgres" },
-              { label: "ML Pipeline", prompt: "Data Ingest -> Feature Store -> Train -> Eval -> Deploy" },
-              { label: "Auth Flow", prompt: "User -> Login -> JWT Issuer -> RBAC Middleware -> API" },
-            ].map((chip) => (
-              <button
-                key={chip.label}
-                onClick={() => { setAiPrompt(chip.prompt); runAiTask("diagram", chip.prompt); }}
-                className={`px-2 py-1 rounded-full text-[10px] font-medium border hover:border-indigo-500 ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-100 border-slate-200"}`}
-              >
-                {chip.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Actions */}
-          <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-500/20">
-            <button onClick={() => runAiTask("cluster")} className={`flex items-center justify-center gap-1.5 px-2 py-2 rounded-xl text-xs font-medium ${darkMode ? "bg-slate-800 hover:bg-slate-700" : "bg-slate-100 hover:bg-slate-200"}`}>
-              <Layers size={14} className="text-indigo-500" /> Cluster Notes
+              <Layers size={13} className="text-indigo-500" /> Cluster
             </button>
-            <button onClick={() => runAiTask("summary")} className={`flex items-center justify-center gap-1.5 px-2 py-2 rounded-xl text-xs font-medium ${darkMode ? "bg-slate-800 hover:bg-slate-700" : "bg-slate-100 hover:bg-slate-200"}`}>
-              <FileText size={14} className="text-indigo-500" /> Summarize
+            <button
+              type="button"
+              onClick={() => runAiTask("summary")}
+              className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-xl text-xs font-medium border ${
+                darkMode ? "bg-slate-800/80 border-slate-700 hover:bg-slate-800" : "bg-slate-50 border-slate-200 hover:bg-slate-100"
+              }`}
+            >
+              <FileText size={13} className="text-indigo-500" /> Summarize
             </button>
+          </div>
+
+          {/* Collapsible Options (Collapsed by default) */}
+          <div className="border border-slate-500/20 rounded-xl overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setAiOptionsOpen((v) => !v)}
+              className="w-full px-2.5 py-1.5 text-[11px] font-semibold flex items-center justify-between opacity-80 hover:opacity-100"
+            >
+              <span>Options · {aiMode} · {layoutPreset}</span>
+              <span>{aiOptionsOpen ? "▴" : "▾"}</span>
+            </button>
+            {aiOptionsOpen && (
+              <div className="px-2.5 pb-2.5 pt-1 flex flex-col gap-2 border-t border-slate-500/15 text-[11px]">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={aiMode}
+                    onChange={(e) => setAiMode(e.target.value as AiMode)}
+                    className={`px-2 py-1 rounded-lg border outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+                  >
+                    <option value="architecture">Architecture</option>
+                    <option value="sequence">Sequence / API</option>
+                    <option value="retro">Sprint Retro</option>
+                    <option value="risk">Risk Audit</option>
+                    <option value="actions">Action Items</option>
+                  </select>
+                  <select
+                    value={aiScope}
+                    onChange={(e) => setAiScope(e.target.value as AiScope)}
+                    className={`px-2 py-1 rounded-lg border outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+                  >
+                    <option value="board">Whole Board</option>
+                    <option value="selected">Selected ({selectedIds.length})</option>
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={layoutPreset}
+                    onChange={(e) => setLayoutPreset(e.target.value as LayoutPreset)}
+                    className={`px-2 py-1 rounded-lg border outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+                  >
+                    <option value="auto">Grid</option>
+                    <option value="horizontal">Pipeline</option>
+                    <option value="swimlanes">Swimlanes</option>
+                    <option value="radial">Radial</option>
+                  </select>
+                  <select
+                    value={connectorRouting}
+                    onChange={(e) => setConnectorRouting(e.target.value as ConnectorRouting)}
+                    className={`px-2 py-1 rounded-lg border outline-none ${darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-50 border-slate-200"}`}
+                  >
+                    <option value="curved">Curved edges</option>
+                    <option value="orthogonal">Orthogonal</option>
+                  </select>
+                </div>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={replacePreviousAiDiagram}
+                    onChange={(e) => setReplacePreviousAiDiagram(e.target.checked)}
+                    className="accent-indigo-600 rounded"
+                  />
+                  Replace previous AI diagram
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={checkpointBeforeAi}
+                    onChange={(e) => setCheckpointBeforeAi(e.target.checked)}
+                    className="accent-indigo-600 rounded"
+                  />
+                  Save checkpoint before AI edits
+                </label>
+              </div>
+            )}
           </div>
 
           {/* Job Progress + Cancel/Retry */}
           {aiJob && (
-            <div className="bg-slate-500/10 border border-slate-500/20 rounded-xl p-2.5 flex flex-col gap-1.5">
+            <div className="bg-slate-500/10 border border-slate-500/20 rounded-xl p-2 flex flex-col gap-1">
               <div className="flex justify-between items-center text-[11px] font-semibold gap-2">
                 <span className="truncate">{aiJob.message}</span>
                 <span className="shrink-0">{aiJob.progress}%</span>
               </div>
               <div className="w-full h-1.5 bg-slate-500/20 rounded-full overflow-hidden">
-                <div className={`h-full transition-all duration-300 ${aiJob.status === "error" ? "bg-red-500" : "bg-indigo-500"}`} style={{ width: `${aiJob.progress}%` }} />
+                <div
+                  className={`h-full transition-all duration-300 ${aiJob.status === "error" ? "bg-red-500" : "bg-indigo-500"}`}
+                  style={{ width: `${aiJob.progress}%` }}
+                />
               </div>
-              <div className="flex justify-end gap-2">
-                {(aiJob.status === "queued" || aiJob.status === "running") && (
-                  <button type="button" onClick={cancelAiJob} className="text-[10px] font-semibold text-amber-500 hover:underline">
-                    Cancel
-                  </button>
-                )}
-                {aiJob.status === "error" && lastAiRequest && (
-                  <button
-                    type="button"
-                    onClick={() => runAiTask(lastAiRequest.task, lastAiRequest.prompt)}
-                    className="text-[10px] font-semibold text-indigo-400 hover:underline"
-                  >
-                    Retry
-                  </button>
-                )}
-              </div>
+              {(aiJob.status === "queued" || aiJob.status === "running" || aiJob.status === "error") && (
+                <div className="flex justify-end gap-2">
+                  {(aiJob.status === "queued" || aiJob.status === "running") && (
+                    <button type="button" onClick={cancelAiJob} className="text-[10px] font-semibold text-amber-500 hover:underline">
+                      Cancel
+                    </button>
+                  )}
+                  {aiJob.status === "error" && lastAiRequest && (
+                    <button
+                      type="button"
+                      onClick={() => runAiTask(lastAiRequest.task, lastAiRequest.prompt)}
+                      className="text-[10px] font-semibold text-indigo-400 hover:underline"
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
           {/* Structured Summary Card */}
           {aiSummary && (
-            <div className={`rounded-xl border p-2.5 flex flex-col gap-1.5 text-[11px] ${darkMode ? "bg-slate-800/80 border-slate-700" : "bg-indigo-50/60 border-indigo-200"}`}>
+            <div
+              className={`rounded-xl border p-2.5 flex flex-col gap-1.5 text-[11px] ${
+                darkMode ? "bg-slate-800/80 border-slate-700" : "bg-indigo-50/60 border-indigo-200"
+              }`}
+            >
               <div className="flex items-center justify-between font-bold">
                 <span className="truncate">{aiSummary.title}</span>
                 <span className="text-[10px] opacity-60">{aiSummary.createdAt}</span>
@@ -3261,24 +3343,35 @@ export default function App() {
             </div>
           )}
 
-          {/* Execution Log */}
-          <div className="flex-1 overflow-y-auto border-t border-slate-500/20 pt-2 flex flex-col gap-1.5">
-            <div className="text-[10px] font-bold uppercase tracking-wider opacity-50">Execution Log</div>
-            {aiLogs.map((log) => (
-              <div
-                key={log.id}
-                className={`text-[11px] p-2 rounded-lg border ${
-                  log.kind === "done"
-                    ? "border-emerald-500/30 bg-emerald-500/10"
-                    : log.kind === "error"
-                    ? "border-red-500/30 bg-red-500/10"
-                    : "border-slate-500/20 bg-slate-500/5"
-                }`}
-              >
-                <span className="opacity-75 font-mono mr-1.5">{log.time}</span>
-                <span>{log.text}</span>
+          {/* Collapsible Execution Log */}
+          <div className="mt-auto border-t border-slate-500/20 pt-2">
+            <button
+              type="button"
+              onClick={() => setAiLogOpen((v) => !v)}
+              className="w-full flex items-center justify-between text-[10px] font-bold uppercase tracking-wider opacity-60 hover:opacity-100"
+            >
+              <span>Log · {aiLogs[0]?.text.slice(0, 28) || "Ready"}</span>
+              <span>{aiLogOpen ? "▾" : "▴"}</span>
+            </button>
+            {aiLogOpen && (
+              <div className="mt-1.5 max-h-36 overflow-y-auto mirro-scroll flex flex-col gap-1">
+                {aiLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className={`text-[11px] p-1.5 rounded-lg border ${
+                      log.kind === "done"
+                        ? "border-emerald-500/30 bg-emerald-500/10"
+                        : log.kind === "error"
+                        ? "border-red-500/30 bg-red-500/10"
+                        : "border-slate-500/20 bg-slate-500/5"
+                    }`}
+                  >
+                    <span className="opacity-75 font-mono mr-1.5">{log.time}</span>
+                    <span>{log.text}</span>
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
           </div>
         </div>
       )}
@@ -3479,6 +3572,7 @@ export default function App() {
                 onMouseDown={(e) => {
                   e.stopPropagation();
                   if (tool === "eraser" && canEdit) {
+                    dragRef.current = { mode: "erase", startX: e.clientX, startY: e.clientY };
                     eraseAtWorldPoint(toWorld(e.clientX, e.clientY), s.id);
                     return;
                   }
