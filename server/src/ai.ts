@@ -47,11 +47,19 @@ export interface BoardObject {
   updatedAt?: number;
 }
 
-export type AiTaskType = "cluster" | "diagram" | "summary";
+export type AiTaskType = "cluster" | "diagram" | "summary" | "critique";
+
+export interface CritiquePinSpec {
+  x: number;
+  y: number;
+  text: string;
+  color?: string;
+}
 
 export interface AiTaskResult {
   upsert: BoardObject[];
   deleteIds: string[];
+  commentPins?: CritiquePinSpec[];
   mode: "llm" | "rule";
   summary: string;
   highlights?: string[];
@@ -795,5 +803,103 @@ export async function summarizeBoard(
     summary: `Summary generated (${contentObjects.length} objects analyzed, ${mode})`,
     highlights,
     actionItems,
+  };
+}
+
+export async function critiqueBoard(
+  objects: BoardObject[],
+  commentCount = 0
+): Promise<AiTaskResult> {
+  const visible = objects.filter((o) => !o.hidden);
+  const nodes = visible.filter(
+    (o) => o.type !== "connector" && o.type !== "stroke" && o.type !== "frame"
+  );
+  const connectors = visible.filter((o) => o.type === "connector");
+  const connectedIds = new Set<string>();
+  for (const c of connectors) {
+    if (c.fromId) connectedIds.add(c.fromId);
+    if (c.toId) connectedIds.add(c.toId);
+  }
+
+  const pins: CritiquePinSpec[] = [];
+
+  if (nodes.length === 0) {
+    return {
+      upsert: [],
+      deleteIds: [],
+      commentPins: [
+        {
+          x: 180,
+          y: 180,
+          text: "Board is empty: add core components or sticky notes before running critique.",
+          color: "#D97706",
+        },
+      ],
+      mode: "rule",
+      summary: "Critique found 1 issue (empty board)",
+    };
+  }
+
+  for (const n of nodes.slice(0, 25)) {
+    const label = (n.text || "").trim();
+    if (!label) {
+      pins.push({ x: n.x + n.w, y: n.y, text: "Missing label on this node.", color: "#DC2626" });
+    } else if (nodes.length > 1 && !connectedIds.has(n.id) && n.type !== "sticky") {
+      pins.push({
+        x: n.x + n.w,
+        y: n.y,
+        text: `Disconnected node "${label.slice(0, 40)}" — clarify data/control flow.`,
+        color: "#D97706",
+      });
+    }
+  }
+
+  const nodeIds = new Set(nodes.map((n) => n.id));
+  for (const c of connectors) {
+    if ((c.fromId && !nodeIds.has(c.fromId)) || (c.toId && !nodeIds.has(c.toId))) {
+      pins.push({
+        x: c.x + 20,
+        y: c.y,
+        text: "Connector points to a missing or deleted node.",
+        color: "#DC2626",
+      });
+    }
+  }
+
+  const llmCritique = await callOptionalLlmJson<{
+    issues?: Array<{ targetId?: string; text?: string; severity?: "warn" | "risk" }>;
+  }>(
+    'Review a whiteboard architecture/flow and return strict JSON: {"issues":[{"targetId":"optional-id","text":"concise critique <=140 chars","severity":"warn|risk"}]}. Max 4 issues.',
+    JSON.stringify({
+      commentCount,
+      nodes: nodes.slice(0, 20).map((n) => ({ id: n.id, type: n.type, text: (n.text || "").slice(0, 80) })),
+      edges: connectors.slice(0, 20).map((c) => ({ from: c.fromId, to: c.toId, label: c.label || c.text || "" })),
+    })
+  );
+
+  let mode: "llm" | "rule" = "rule";
+  if (Array.isArray(llmCritique?.issues) && llmCritique.issues.length > 0) {
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    for (const issue of llmCritique.issues.slice(0, 4)) {
+      const text = String(issue.text || "").trim().slice(0, 300);
+      if (!text) continue;
+      const target = issue.targetId ? byId.get(issue.targetId) : undefined;
+      pins.push({
+        x: target ? target.x + target.w : 140,
+        y: target ? target.y : 140 + pins.length * 48,
+        text: `[AI Critique] ${text}`,
+        color: issue.severity === "risk" ? "#DC2626" : "#7C3AED",
+      });
+    }
+    if (pins.length > 0) mode = "llm";
+  }
+
+  const cappedPins = pins.slice(0, 8);
+  return {
+    upsert: [],
+    deleteIds: [],
+    commentPins: cappedPins,
+    mode,
+    summary: `Critique generated ${cappedPins.length} comment pin(s) (${mode})`,
   };
 }

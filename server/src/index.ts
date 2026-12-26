@@ -5,7 +5,15 @@ import cors from "cors";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import * as Y from "yjs";
 import { v4 as uuidv4 } from "uuid";
-import { clusterStickies, textToDiagram, summarizeBoard, BoardObject } from "./ai";
+import {
+  clusterStickies,
+  textToDiagram,
+  summarizeBoard,
+  critiqueBoard,
+  BoardObject,
+  AiTaskType,
+} from "./ai";
+import { BoardRedisBus } from "./redisBus";
 import {
   type RequestAuth,
   type Role,
@@ -75,10 +83,15 @@ interface BoardRoom {
   clients: Set<WebSocket>;
   clientMeta: WeakMap<WebSocket, WsClientMeta>;
   members: Map<string, Role>;
+  unsubscribeBus?: () => void;
 }
 
 type AuthedUserRequest = Request & { user: PublicUser };
 type AuthedBoardRequest = Request & { auth: RequestAuth };
+
+const INSTANCE_ID = uuidv4();
+const redisBus = new BoardRedisBus(INSTANCE_ID);
+let redisEnabled = false;
 
 const rooms = new Map<string, BoardRoom>();
 const roomLoading = new Map<string, Promise<BoardRoom>>();
@@ -211,6 +224,7 @@ async function getOrCreateRoom(boardId: string): Promise<BoardRoom> {
 
     const clients = new Set<WebSocket>();
     const clientMeta = new WeakMap<WebSocket, WsClientMeta>();
+
     doc.on("update", (update: Uint8Array, origin: unknown) => {
       for (const ws of clients) {
         if (ws !== origin && ws.readyState === WebSocket.OPEN) {
@@ -219,6 +233,12 @@ async function getOrCreateRoom(boardId: string): Promise<BoardRoom> {
       }
 
       if (origin === "db-load") return;
+
+      if (origin !== "redis-pubsub" && redisEnabled) {
+        void redisBus.publish(boardId, "yjs-update", update).catch((err) => {
+          console.error(`[redis] publish yjs-update failed for ${boardId}:`, err);
+        });
+      }
 
       scheduleBoardSave(boardId);
 
@@ -235,6 +255,30 @@ async function getOrCreateRoom(boardId: string): Promise<BoardRoom> {
     });
 
     const room: BoardRoom = { doc, clients, clientMeta, members: new Map() };
+
+    if (redisEnabled) {
+      room.unsubscribeBus = await redisBus.subscribeBoard(boardId, (msg) => {
+        const buf = Buffer.from(msg.payloadBase64, "base64");
+        if (msg.kind === "yjs-update") {
+          Y.applyUpdate(doc, new Uint8Array(buf), "redis-pubsub");
+          return;
+        }
+        if (msg.kind === "cursor") {
+          const text = buf.toString("utf8");
+          for (const ws of clients) {
+            if (ws.readyState === WebSocket.OPEN) ws.send(text);
+          }
+          return;
+        }
+        if (msg.kind === "comment-sync" || msg.kind === "board-meta") {
+          const signal = JSON.stringify({ type: msg.kind, boardId });
+          for (const ws of clients) {
+            if (ws.readyState === WebSocket.OPEN) ws.send(signal);
+          }
+        }
+      });
+    }
+
     rooms.set(boardId, room);
     return room;
   })();
@@ -374,6 +418,7 @@ app.get("/health", async (_req, res) => {
   res.json({
     status: "ok",
     storage: getStorageMode(),
+    redisPubSub: redisEnabled,
     boards,
     users,
     activeRooms: rooms.size,
@@ -501,6 +546,7 @@ app.patch(
       room.doc.getMap<unknown>("meta").set("title", title);
     }, "rest-api");
     await flushBoardSave(boardId);
+    if (redisEnabled) void redisBus.publish(boardId, "board-meta", title).catch(() => {});
     res.json({ id: boardId, title });
   }
 );
@@ -519,6 +565,7 @@ app.delete(
 
     disconnectClients(boardId, () => true, 4004, "Board deleted");
     const removedRoom = rooms.get(boardId);
+    removedRoom?.unsubscribeBus?.();
     rooms.delete(boardId);
     boardUpdateCounts.delete(boardId);
 
@@ -770,6 +817,7 @@ app.patch(
       room.doc.getMap<unknown>("meta").set("title", title);
     }, "rest-api");
     await flushBoardSave(boardId);
+    if (redisEnabled) void redisBus.publish(boardId, "board-meta", title).catch(() => {});
     res.json({ title });
   }
 );
@@ -899,6 +947,7 @@ app.post(
       yComments.set(String(comment.id), comment);
     }, "comment-api");
     await flushBoardSave(boardId);
+    if (redisEnabled) void redisBus.publish(boardId, "comment-sync", "sync").catch(() => {});
 
     res.status(201).json(comment);
   }
@@ -943,6 +992,7 @@ app.patch(
       yComments.set(commentId, updated);
     }, "comment-api");
     await flushBoardSave(boardId);
+    if (redisEnabled) void redisBus.publish(boardId, "comment-sync", "sync").catch(() => {});
 
     res.json(updated);
   }
@@ -975,6 +1025,7 @@ app.delete(
       yComments.delete(commentId);
     }, "comment-api");
     await flushBoardSave(boardId);
+    if (redisEnabled) void redisBus.publish(boardId, "comment-sync", "sync").catch(() => {});
 
     res.json({ deleted: true, id: commentId });
   }
@@ -1066,11 +1117,11 @@ app.delete(
   }
 );
 
-// --- ASYNC AI FACILITATOR (single undoable CRDT transaction) ---
+// --- ASYNC AI FACILITATOR (single undoable CRDT transaction + critique pins) ---
 interface AiJob {
   id: string;
   boardId: string;
-  task: "cluster" | "diagram" | "summary";
+  task: AiTaskType;
   status: "queued" | "running" | "done" | "error";
   progress: number;
   message: string;
@@ -1085,11 +1136,11 @@ app.post(
   (req, res) => {
     const boardId = String(req.params.board_id);
     const { task, prompt = "" } = (req.body || {}) as {
-      task: "cluster" | "diagram" | "summary";
+      task: AiTaskType;
       prompt?: string;
     };
 
-    if (!["cluster", "diagram", "summary"].includes(task)) {
+    if (!["cluster", "diagram", "summary", "critique"].includes(task)) {
       res.status(400).json({ error: "Invalid AI task" });
       return;
     }
@@ -1127,9 +1178,35 @@ app.post(
               ? await clusterStickies(currentObjects)
               : task === "diagram"
                 ? await textToDiagram(String(prompt), currentObjects)
-                : await summarizeBoard(currentObjects, yComments.size);
+                : task === "critique"
+                  ? await critiqueBoard(currentObjects, yComments.size)
+                  : await summarizeBoard(currentObjects, yComments.size);
 
           job.mode = result.mode;
+
+          if (result.commentPins?.length) {
+            const now = Date.now();
+            room.doc.transact(() => {
+              for (const pin of result.commentPins!) {
+                const id = uuidv4();
+                yComments.set(id, {
+                  id,
+                  x: Number(pin.x),
+                  y: Number(pin.y),
+                  text: pin.text.slice(0, 1000),
+                  author: "AI Critic",
+                  authorId: "ai-critic",
+                  color: pin.color || "#7C3AED",
+                  resolved: false,
+                  createdAt: now,
+                });
+              }
+            }, "ai-critique");
+            await flushBoardSave(boardId);
+            if (redisEnabled) {
+              void redisBus.publish(boardId, "comment-sync", "sync").catch(() => {});
+            }
+          }
 
           if (result.upsert.length === 0 && result.deleteIds.length === 0) {
             job.status = "done";
@@ -1243,6 +1320,11 @@ wss.on("connection", (ws, req) => {
           client.send(msg);
         }
       }
+      if (redisEnabled) {
+        void redisBus.publish(boardId, "cursor", msg).catch((err) => {
+          console.error(`[redis] publish cursor failed for ${boardId}:`, err);
+        });
+      }
       return;
     }
 
@@ -1311,11 +1393,15 @@ async function shutdown(signal: string): Promise<void> {
   await flushAllPendingSaves().catch((err) => {
     console.error("[db] flush error during shutdown:", err);
   });
+  for (const room of rooms.values()) {
+    room.unsubscribeBus?.();
+  }
   for (const ws of wss.clients) {
     ws.close(1001, "Server shutting down");
   }
   wss.close();
   await new Promise<void>((resolve) => server.close(() => resolve()));
+  await redisBus.close().catch((err) => console.error("[redis] close error:", err));
   await closeDb().catch((err) => console.error("[db] close error:", err));
   process.exit(0);
 }
@@ -1325,9 +1411,16 @@ process.on("SIGINT", () => void shutdown("SIGINT"));
 
 async function startServer(): Promise<void> {
   const mode = await initDb();
+  try {
+    redisEnabled = await redisBus.connect(process.env.REDIS_URL);
+  } catch (err) {
+    console.warn("[redis] failed to connect, falling back to in-memory fanout:", err);
+    redisEnabled = false;
+  }
+
   server.listen(PORT, () => {
     console.log(
-      `Mirro server running on http://localhost:${PORT} (storage: ${mode}, eval hooks: ${ENABLE_EVAL_HOOKS}, llm: ${LLM_ENABLED})`
+      `Mirro server running on http://localhost:${PORT} (storage: ${mode}, redisPubSub: ${redisEnabled}, eval hooks: ${ENABLE_EVAL_HOOKS}, llm: ${LLM_ENABLED})`
     );
     if (JWT_SECRET === "dev-secret") {
       console.warn("WARNING: Using default JWT_SECRET. Set a strong JWT_SECRET in production.");

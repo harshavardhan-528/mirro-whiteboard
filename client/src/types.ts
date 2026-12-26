@@ -43,7 +43,6 @@ export interface BoardObject {
   rotation?: number;
   fromId?: string;
   toId?: string;
-  // Step 2 canvas additions
   points?: Point2D[];
   isHighlighter?: boolean;
   imageUrl?: string;
@@ -57,6 +56,7 @@ export interface CommentPin {
   y: number;
   text: string;
   author: string;
+  authorId?: string;
   color: string;
   resolved: boolean;
   createdAt: number;
@@ -89,7 +89,7 @@ export interface RemoteCursor {
 
 export interface AiJobStatus {
   id: string;
-  task: "cluster" | "diagram" | "summary";
+  task: "cluster" | "diagram" | "summary" | "critique";
   status: "queued" | "running" | "done" | "error";
   progress: number;
   message: string;
@@ -314,11 +314,12 @@ export function computeAlignGuides(
     });
   }
   if (matchY && bestDy !== null) {
+    const mx = matchX as { pos: number; other: BoardObject } | null;
     guides.push({
       axis: "y",
       pos: matchY.pos,
-      from: Math.min(box.x, matchX?.other.x ?? box.x) - 24,
-      to: Math.max(box.x + box.w, matchY.other.x + matchY.other.w) + 24,
+      from: Math.min(box.x, mx ? mx.other.x : box.x) - 24,
+      to: Math.max(box.x + box.w, mx ? mx.other.x + mx.other.w : box.x + box.w) + 24,
     });
   }
 
@@ -506,4 +507,57 @@ export function buildBoardSvg(objects: BoardObject[], darkMode: boolean) {
 
   lines.push(`</svg>`);
   return { svg: lines.join("\n"), width, height };
+}
+
+export interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+export function createVoiceStickyListener(
+  onTranscript: (sticky: BoardObject) => void,
+  opts?: { x?: number; y?: number; color?: string; lang?: string }
+): { supported: boolean; start: () => void; stop: () => void } {
+  const win = window as unknown as {
+    SpeechRecognition?: new () => SpeechRecognitionLike;
+    webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+  };
+  const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
+  if (!Ctor) {
+    return { supported: false, start: () => {}, stop: () => {} };
+  }
+
+  const rec = new Ctor();
+  rec.lang = opts?.lang || "en-US";
+  rec.interimResults = false;
+  rec.maxAlternatives = 1;
+
+  rec.onresult = (ev) => {
+    const transcript = ev.results?.[0]?.[0]?.transcript?.trim();
+    if (!transcript) return;
+    onTranscript({
+      id: crypto.randomUUID(),
+      type: "sticky",
+      x: opts?.x ?? 160,
+      y: opts?.y ?? 160,
+      w: 200,
+      h: 140,
+      text: transcript,
+      color: opts?.color ?? COLORS.sticky,
+      align: "left",
+      zIndex: 2,
+    });
+  };
+
+  return {
+    supported: true,
+    start: () => rec.start(),
+    stop: () => rec.stop(),
+  };
 }

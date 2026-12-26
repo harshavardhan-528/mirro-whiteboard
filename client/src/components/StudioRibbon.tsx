@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bold,
   Italic,
@@ -18,6 +18,8 @@ import {
   Grid,
   Maximize2,
   EyeOff,
+  Mic,
+  MicOff,
 } from "lucide-react";
 import {
   type BoardObject,
@@ -26,6 +28,7 @@ import {
   SWATCHES,
   type StrokeStyle,
   type Tool,
+  createVoiceStickyListener,
   resolveFontSize,
   resolveRadius,
   resolveStrokeStyle,
@@ -50,6 +53,7 @@ interface StudioRibbonProps {
   onShiftLayer: (dir: "front" | "back") => void;
   onDuplicate: () => void;
   onDelete: () => void;
+  onVoiceSticky?: (sticky: BoardObject) => void;
 }
 
 const INK_SWATCHES = ["#0F172A", "#4F46E5", "#DC2626", "#059669", "#D97706", "#FACC15", "#FFFFFF"];
@@ -138,6 +142,7 @@ export default function StudioRibbon({
   onShiftLayer,
   onDuplicate,
   onDelete,
+  onVoiceSticky,
 }: StudioRibbonProps) {
   const singleObj = selectedObjs.length === 1 ? selectedObjs[0] : null;
   const singleFontSize =
@@ -145,10 +150,19 @@ export default function StudioRibbon({
       ? resolveFontSize(singleObj)
       : 14;
   const [fontSizeDraft, setFontSizeDraft] = useState(String(singleFontSize));
+  const [listening, setListening] = useState(false);
+  const voiceStopRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     setFontSizeDraft(String(singleFontSize));
   }, [singleObj?.id, singleFontSize]);
+
+  useEffect(() => {
+    return () => {
+      voiceStopRef.current?.();
+      voiceStopRef.current = null;
+    };
+  }, []);
 
   const barCls = darkMode
     ? "bg-slate-950/90 border-slate-800/90 text-slate-100 backdrop-blur"
@@ -173,6 +187,39 @@ export default function StudioRibbon({
 
   const hasStrokeSelected = selectedObjs.some((o) => o.type === "stroke");
   const isDrawingTool = activeTool === "pen" || activeTool === "highlighter";
+
+  const toggleVoiceSticky = () => {
+    if (!canEdit || !onVoiceSticky) return;
+    if (listening) {
+      voiceStopRef.current?.();
+      voiceStopRef.current = null;
+      setListening(false);
+      return;
+    }
+
+    const jitterX = 140 + Math.round(Math.random() * 120);
+    const jitterY = 140 + Math.round(Math.random() * 120);
+    const listener = createVoiceStickyListener(
+      (sticky) => {
+        onVoiceSticky(sticky);
+        setListening(false);
+      },
+      { x: jitterX, y: jitterY }
+    );
+
+    if (!listener.supported) {
+      alert("Voice-to-Sticky requires a browser with Web Speech API support (e.g. Chrome/Edge).");
+      return;
+    }
+
+    voiceStopRef.current = listener.stop;
+    setListening(true);
+    try {
+      listener.start();
+    } catch {
+      setListening(false);
+    }
+  };
 
   const commitFontSizeDraft = () => {
     const parsed = Number(fontSizeDraft);
@@ -264,11 +311,24 @@ export default function StudioRibbon({
               <Maximize2 size={13} className="mr-1" />
               <span className="font-medium">Fit</span>
             </button>
+            {canEdit && onVoiceSticky && (
+              <button
+                type="button"
+                onClick={toggleVoiceSticky}
+                className={btnCls(listening)}
+                title={listening ? "Stop voice dictation" : "Dictate a sticky note"}
+              >
+                {listening ? <MicOff size={13} className="mr-1" /> : <Mic size={13} className="mr-1" />}
+                <span className="font-medium">{listening ? "Listening..." : "Voice Sticky"}</span>
+              </button>
+            )}
           </div>
         </div>
         <div className="text-[11px] opacity-60 truncate">
           {canEdit
-            ? isDrawingTool
+            ? listening
+              ? "Speak now to create a sticky note..."
+              : isDrawingTool
               ? "Drag to sketch · Esc or V for Select"
               : "Double-click to edit · Space to pan · Right-click for menu"
             : "View-only mode — switch role to edit"}

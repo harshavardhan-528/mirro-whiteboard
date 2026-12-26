@@ -102,6 +102,7 @@ interface DragState {
   arrowFromId?: string;
 }
 
+type AiTask = "cluster" | "diagram" | "summary" | "critique";
 type AiMode = "architecture" | "sequence" | "retro" | "risk" | "actions";
 type AiScope = "board" | "selected";
 type LayoutPreset = "auto" | "horizontal" | "swimlanes" | "radial";
@@ -116,7 +117,7 @@ interface AiSummaryCard {
 
 interface AiUndoSnapshot {
   id: string;
-  task: "cluster" | "diagram" | "summary";
+  task: Exclude<AiTask, "critique">;
   mode: AiMode;
   prompt: string;
   createdAt: string;
@@ -192,6 +193,7 @@ export default function App() {
   const [openCommentId, setOpenCommentId] = useState<string | null>(null);
   const [draftComment, setDraftComment] = useState<{ x: number; y: number; text: string } | null>(null);
   const [commentDraftText, setCommentDraftText] = useState("");
+  const [commentDirty, setCommentDirty] = useState(false);
   const [commentBusy, setCommentBusy] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
   const [remoteCursors, setRemoteCursors] = useState<Record<string, RemoteCursor>>({});
@@ -251,7 +253,7 @@ export default function App() {
   const [checkpointBeforeAi, setCheckpointBeforeAi] = useState(true);
   const [aiJob, setAiJob] = useState<AiJobStatus | null>(null);
   const [aiSummary, setAiSummary] = useState<AiSummaryCard | null>(null);
-  const [lastAiRequest, setLastAiRequest] = useState<{ task: "cluster" | "diagram" | "summary"; prompt: string } | null>(null);
+  const [lastAiRequest, setLastAiRequest] = useState<{ task: AiTask; prompt: string } | null>(null);
   const [aiUndoStack, setAiUndoStack] = useState<AiUndoSnapshot[]>([]);
   const [aiLogs, setAiLogs] = useState<AiLogEntry[]>([
     { id: "init", time: "Ready", text: "AI Facilitator connected to Yjs CRDT transaction queue.", kind: "info" },
@@ -274,10 +276,11 @@ export default function App() {
   const aiPollRef = useRef<number | null>(null);
   const aiAbortRef = useRef<AbortController | null>(null);
   const pendingAiSnapshotRef = useRef<{
-    task: "cluster" | "diagram" | "summary";
+    task: Exclude<AiTask, "critique">;
     mode: AiMode;
     prompt: string;
     previousObjects: Record<string, BoardObject>;
+    replacePrevious: boolean;
   } | null>(null);
 
   const canEdit = role === "owner" || role === "editor";
@@ -482,6 +485,13 @@ export default function App() {
     });
   }, [comments]);
 
+  // Keep open comment draft synced with remote updates unless user is actively editing
+  useEffect(() => {
+    if (!openCommentId || commentDirty) return;
+    const pin = comments.find((c) => c.id === openCommentId);
+    if (pin) setCommentDraftText(pin.text);
+  }, [comments, openCommentId, commentDirty]);
+
   const unreadCount = notifications.filter((n) => !n.read).length;
 
   // Session bootstrap
@@ -652,6 +662,7 @@ export default function App() {
     setEditingId(null);
     setEditingConnectorId(null);
     setOpenCommentId(null);
+    setCommentDirty(false);
     setDraftComment(null);
     const url = new URL(window.location.href);
     url.search = "";
@@ -669,6 +680,7 @@ export default function App() {
     setEditingId(null);
     setEditingConnectorId(null);
     setOpenCommentId(null);
+    setCommentDirty(false);
     setDraftComment(null);
     setCommentError(null);
     if (nextRole !== "owner" && nextRole !== "editor") setAiOpen(false);
@@ -781,6 +793,38 @@ export default function App() {
     }
   };
 
+  // Voice-to-Sticky handler wired to StudioRibbon
+  const handleVoiceSticky = (sticky: BoardObject) => {
+    if (!canEdit || !docRef.current) return;
+    const yObjects = docRef.current.getMap<BoardObject>("objects");
+    const maxZ = Array.from(yObjects.values()).reduce((m, o) => Math.max(m, o.zIndex || 0), 1);
+    const c = getViewportCenterWorld();
+    const w = sticky.w || 200;
+    const h = sticky.h || 140;
+    const id = sticky.id || crypto.randomUUID();
+    const nextSticky: BoardObject = {
+      ...sticky,
+      id,
+      type: "sticky",
+      x: snap(c.x - w / 2),
+      y: snap(c.y - h / 2),
+      w,
+      h,
+      text: (sticky.text || "").trim() || "Voice note",
+      color: sticky.color || COLORS.sticky,
+      align: sticky.align || "left",
+      locked: false,
+      hidden: false,
+      zIndex: maxZ + 1,
+    };
+    docRef.current.transact(() => {
+      yObjects.set(id, nextSticky);
+    });
+    setSelectedIds([id]);
+    setTool("select");
+    pushAiLog(`Voice sticky added: "${nextSticky.text.slice(0, 40)}"`, "done");
+  };
+
   // Freehand stroke helpers (separate pen vs highlighter ink state)
   const startFreehandStroke = (pt: Point2D, activeTool: "pen" | "highlighter") => {
     const isHighlighter = activeTool === "highlighter";
@@ -845,6 +889,7 @@ export default function App() {
       setDraftComment(null);
       setOpenCommentId(id);
       setCommentDraftText(text);
+      setCommentDirty(false);
       return;
     }
 
@@ -872,6 +917,7 @@ export default function App() {
       setDraftComment(null);
       setOpenCommentId(created.id);
       setCommentDraftText(created.text);
+      setCommentDirty(false);
     } catch {
       setCommentError("Network error posting comment.");
     } finally {
@@ -898,6 +944,7 @@ export default function App() {
       const updated: CommentPin = await res.json();
       setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
       setCommentDraftText(updated.text);
+      setCommentDirty(false);
     } catch {
       setCommentError("Network error saving comment.");
     } finally {
@@ -914,7 +961,10 @@ export default function App() {
       const yc = docRef.current.getMap<CommentPin>("comments");
       const cur = yc.get(pin.id);
       if (cur) docRef.current.transact(() => yc.set(pin.id, { ...cur, resolved: nextResolved }));
-      if (nextResolved) setOpenCommentId(null);
+      if (nextResolved) {
+        setOpenCommentId(null);
+        setCommentDirty(false);
+      }
       return;
     }
 
@@ -933,7 +983,10 @@ export default function App() {
       }
       const updated: CommentPin = await res.json();
       setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-      if (nextResolved) setOpenCommentId(null);
+      if (nextResolved) {
+        setOpenCommentId(null);
+        setCommentDirty(false);
+      }
     } catch {
       setCommentError("Network error updating comment.");
     } finally {
@@ -948,6 +1001,7 @@ export default function App() {
     if (canEdit && docRef.current) {
       docRef.current.transact(() => docRef.current?.getMap<CommentPin>("comments").delete(pin.id));
       setOpenCommentId(null);
+      setCommentDirty(false);
       return;
     }
 
@@ -965,6 +1019,7 @@ export default function App() {
       }
       setComments((prev) => prev.filter((c) => c.id !== pin.id));
       setOpenCommentId(null);
+      setCommentDirty(false);
     } catch {
       setCommentError("Network error deleting comment.");
     } finally {
@@ -1223,16 +1278,15 @@ export default function App() {
   const deleteIds = (ids: string[]) => {
     if (!canEdit || !docRef.current || ids.length === 0) return;
     const yObjects = docRef.current.getMap<BoardObject>("objects");
-    const idSet = new Set(ids);
     docRef.current.transact(() => {
       ids.forEach((id) => {
         const target = yObjects.get(id);
         if (target && !target.locked) yObjects.delete(id);
       });
       for (const [k, v] of yObjects.entries()) {
-        if (v.type === "connector" && ((v.fromId && idSet.has(v.fromId)) || (v.toId && idSet.has(v.toId)))) {
-          const fromGone = v.fromId && !yObjects.has(v.fromId);
-          const toGone = v.toId && !yObjects.has(v.toId);
+        if (v.type === "connector") {
+          const fromGone = Boolean(v.fromId && !yObjects.has(v.fromId));
+          const toGone = Boolean(v.toId && !yObjects.has(v.toId));
           if (fromGone || toGone) yObjects.delete(k);
         }
       }
@@ -1329,6 +1383,7 @@ export default function App() {
     setEditingId(null);
     setEditingConnectorId(null);
     setOpenCommentId(null);
+    setCommentDirty(false);
     setDraftComment(null);
     setCommentError(null);
     pushAiLog("Board cleared (safety snapshot saved in History).", "info");
@@ -1485,12 +1540,13 @@ export default function App() {
     pushAiLog("Cancelled active AI job.", "info");
   };
 
-  const buildLocalSummary = (scopeItems: BoardObject[]): AiSummaryCard => {
+  const buildLocalSummary = (scopeItems: BoardObject[], allItems: BoardObject[]): AiSummaryCard => {
     const stickies = scopeItems.filter((o) => o.type === "sticky").map((o) => o.text.trim()).filter(Boolean);
     const nodes = scopeItems.filter((o) => o.type !== "connector" && o.type !== "stroke" && o.type !== "frame");
-    const connectors = objects.filter((o) => o.type === "connector");
+    const frameCount = allItems.filter((o) => o.type === "frame" && !o.hidden).length;
+    const connectors = allItems.filter((o) => o.type === "connector");
     const highlights = [
-      `${nodes.length} nodes across ${visibleFrames.length} frames, linked by ${connectors.length} connectors.`,
+      `${nodes.length} nodes across ${frameCount} frames, linked by ${connectors.length} connectors.`,
       stickies.length ? `Top notes: ${stickies.slice(0, 3).join(" · ")}` : "No sticky notes in current scope.",
       aiMode === "risk"
         ? "Check single-point-of-failure nodes and unguarded external boundaries."
@@ -1511,8 +1567,8 @@ export default function App() {
     };
   };
 
-  // AI Facilitator
-  const runAiTask = async (task: "cluster" | "diagram" | "summary", customPrompt?: string) => {
+  // AI Facilitator (cluster, diagram, summary, critique)
+  const runAiTask = async (task: AiTask, customPrompt?: string) => {
     if (!boardId || !token || !canEdit) return;
     if (aiPollRef.current !== null) {
       window.clearInterval(aiPollRef.current);
@@ -1522,34 +1578,30 @@ export default function App() {
     const controller = new AbortController();
     aiAbortRef.current = controller;
 
-    const promptToSend = customPrompt ?? aiPrompt;
+    const promptToSend = customPrompt ?? (task === "critique" ? "Critique architecture and disconnected nodes" : aiPrompt);
     setLastAiRequest({ task, prompt: promptToSend });
-    setAiOpen(true);
+    if (task !== "critique") setAiOpen(true);
 
-    if (checkpointBeforeAi && task !== "summary" && objects.length > 0) {
+    if (checkpointBeforeAi && (task === "cluster" || task === "diagram") && objects.length > 0) {
       await createCheckpoint(`Before AI: ${task}`);
     }
 
     const beforeMap = captureBoardObjectsMap();
     const effectiveScope: AiScope = aiScope === "selected" && selectedIds.length > 0 ? "selected" : "board";
+    const shouldReplacePrevious =
+      replacePreviousAiDiagram && task === "diagram" && aiUndoStack[0]?.task === "diagram";
 
-    if (replacePreviousAiDiagram && task === "diagram" && aiUndoStack[0]?.task === "diagram" && docRef.current) {
-      const yObjects = docRef.current.getMap<BoardObject>("objects");
-      const prevKeys = new Set(Object.keys(aiUndoStack[0].previousObjects));
-      const currentKeys = Array.from(yObjects.keys());
-      docRef.current.transact(() => {
-        currentKeys.forEach((id) => {
-          if (!prevKeys.has(id)) yObjects.delete(id);
-        });
-      });
+    if (task === "cluster" || task === "diagram" || task === "summary") {
+      pendingAiSnapshotRef.current = {
+        task,
+        mode: aiMode,
+        prompt: promptToSend,
+        previousObjects: beforeMap,
+        replacePrevious: shouldReplacePrevious,
+      };
+    } else {
+      pendingAiSnapshotRef.current = null;
     }
-
-    pendingAiSnapshotRef.current = {
-      task,
-      mode: aiMode,
-      prompt: promptToSend,
-      previousObjects: beforeMap,
-    };
 
     const scopedPrompt = `[mode=${aiMode}; scope=${effectiveScope}; layout=${layoutPreset}; selectedIds=${selectedIds.join(",")}] ${promptToSend}`;
 
@@ -1598,7 +1650,20 @@ export default function App() {
 
             const pending = pendingAiSnapshotRef.current;
             pendingAiSnapshotRef.current = null;
+
             if (pending && task !== "summary") {
+              const yObjects = docRef.current?.getMap<BoardObject>("objects");
+              const prevDiagSnapshot = aiUndoStack[0];
+              if (pending.replacePrevious && prevDiagSnapshot && yObjects && docRef.current) {
+                const prevKeys = new Set(Object.keys(prevDiagSnapshot.previousObjects));
+                const currentKeys = Array.from(yObjects.keys());
+                docRef.current.transact(() => {
+                  currentKeys.forEach((id) => {
+                    if (!prevKeys.has(id)) yObjects.delete(id);
+                  });
+                });
+              }
+
               const afterMap = captureBoardObjectsMap();
               const prevKeys = new Set(Object.keys(pending.previousObjects));
               const afterKeys = new Set(Object.keys(afterMap));
@@ -1618,12 +1683,15 @@ export default function App() {
             }
 
             if (task === "summary") {
+              const liveObjects = docRef.current
+                ? Array.from(docRef.current.getMap<BoardObject>("objects").values())
+                : objects;
               const scopeItems =
                 effectiveScope === "selected"
-                  ? objects.filter((o) => selectedIds.includes(o.id))
-                  : objects;
-              setAiSummary(buildLocalSummary(scopeItems));
-            } else if (layoutPreset !== "auto") {
+                  ? liveObjects.filter((o) => selectedIds.includes(o.id))
+                  : liveObjects;
+              setAiSummary(buildLocalSummary(scopeItems, liveObjects));
+            } else if (task !== "critique" && layoutPreset !== "auto") {
               autoLayoutBoard(layoutPreset);
             }
           } else if (job.status === "error") {
@@ -1713,21 +1781,31 @@ export default function App() {
     const img = new Image();
     const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }));
     img.onload = () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = width * 2;
-      canvas.height = height * 2;
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        ctx.scale(2, 2);
-        ctx.drawImage(img, 0, 0);
-        const a = document.createElement("a");
-        a.href = canvas.toDataURL("image/png");
-        a.download = `${(boardTitle || "mirro-board").toLowerCase().replace(/\s+/g, "-")}.png`;
-        a.click();
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = width * 2;
+        canvas.height = height * 2;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.scale(2, 2);
+          ctx.drawImage(img, 0, 0);
+          const a = document.createElement("a");
+          a.href = canvas.toDataURL("image/png");
+          a.download = `${(boardTitle || "mirro-board").toLowerCase().replace(/\s+/g, "-")}.png`;
+          a.click();
+          pushAiLog("Exported board as PNG.", "done");
+        }
+      } catch {
+        pushAiLog("PNG export blocked (embedded external image); use SVG export.", "error");
+      } finally {
+        URL.revokeObjectURL(url);
+        setExportOpen(false);
       }
+    };
+    img.onerror = () => {
       URL.revokeObjectURL(url);
       setExportOpen(false);
-      pushAiLog("Exported board as PNG.", "done");
+      pushAiLog("Failed to render SVG to PNG.", "error");
     };
     img.src = url;
   };
@@ -1739,7 +1817,7 @@ export default function App() {
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
-    const win = window.open("", "_blank");
+    const win = window.open("", "_blank", "noopener,noreferrer");
     if (!win) {
       pushAiLog("Pop-up blocked — allow pop-ups to export PDF.", "error");
       return;
@@ -1792,6 +1870,7 @@ export default function App() {
       const pos = toWorld(e.clientX, e.clientY);
       setDraftComment({ x: Math.round(pos.x), y: Math.round(pos.y), text: "" });
       setOpenCommentId(null);
+      setCommentDirty(false);
       setCommentError(null);
       setTool("select");
       return;
@@ -1799,6 +1878,7 @@ export default function App() {
 
     if (!e.shiftKey) setSelectedIds([]);
     setOpenCommentId(null);
+    setCommentDirty(false);
     setCommentError(null);
     const startW = toWorld(e.clientX, e.clientY);
     dragRef.current = {
@@ -2159,6 +2239,7 @@ export default function App() {
         setTool("select");
         setSelectedIds([]);
         setOpenCommentId(null);
+        setCommentDirty(false);
         setDraftComment(null);
         setCommentError(null);
         return;
@@ -2237,7 +2318,7 @@ export default function App() {
         return;
       }
 
-      if (e.key === "0") {
+      if (e.key === "0" && !e.metaKey && !e.ctrlKey) {
         s.zoomToFit();
         return;
       }
@@ -2286,6 +2367,7 @@ export default function App() {
       { id: "ai-cluster", label: "AI: Cluster Sticky Notes", action: () => runAiTask("cluster"), disabled: !canEdit },
       { id: "ai-diagram", label: "AI: Generate Architecture Diagram", action: () => runAiTask("diagram"), disabled: !canEdit },
       { id: "ai-summary", label: "AI: Summarize Board & Actions", action: () => runAiTask("summary"), disabled: !canEdit },
+      { id: "ai-critique", label: "AI: Architecture Critique Pins", action: () => runAiTask("critique"), disabled: !canEdit },
     ].filter((c) => !c.disabled);
     if (!cmdQuery.trim()) return list;
     const q = cmdQuery.toLowerCase();
@@ -2323,6 +2405,7 @@ export default function App() {
   const activePeers = Object.values(remoteCursors);
   const singleSelectedId = selectedIds.length === 1 ? selectedIds[0] : null;
   const minimapLeft = presentMode ? 16 : sidebarTab ? 328 : 72;
+  const critiqueBusy = aiJob?.task === "critique" && (aiJob.status === "queued" || aiJob.status === "running");
 
   const renderNode = (obj: BoardObject) => {
     const isSelected = selectedIds.includes(obj.id);
@@ -2745,7 +2828,10 @@ export default function App() {
                           key={n.id}
                           onClick={() => {
                             const target = comments.find((c) => c.id === n.commentId);
-                            if (target) setCommentDraftText(target.text);
+                            if (target) {
+                              setCommentDraftText(target.text);
+                              setCommentDirty(false);
+                            }
                             setCommentError(null);
                             setOpenCommentId(n.commentId);
                             setNotifOpen(false);
@@ -2800,7 +2886,7 @@ export default function App() {
         </header>
       )}
 
-      {/* Permanent Formatting Ribbon */}
+      {/* Permanent Formatting Ribbon (Wired: onVoiceSticky) */}
       {!presentMode && (
         <StudioRibbon
           darkMode={darkMode}
@@ -2820,10 +2906,11 @@ export default function App() {
           onShiftLayer={shiftLayerBulk}
           onDuplicate={duplicateSelected}
           onDelete={() => deleteIds(selectedIds)}
+          onVoiceSticky={handleVoiceSticky}
         />
       )}
 
-      {/* Collapsible Left Studio Rail */}
+      {/* Collapsible Left Studio Rail (Wired: onRunAiCritique & critiqueBusy) */}
       {!presentMode && (
         <StudioSidebar
           darkMode={darkMode}
@@ -2855,6 +2942,8 @@ export default function App() {
           onApplyTemplate={applyTemplate}
           onUndo={() => undoRef.current?.undo()}
           onRedo={() => undoRef.current?.redo()}
+          onRunAiCritique={() => void runAiTask("critique")}
+          critiqueBusy={critiqueBusy}
         />
       )}
 
@@ -3125,7 +3214,7 @@ export default function App() {
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
-                  runAiTask("diagram");
+                  void runAiTask("diagram");
                 }
               }}
               placeholder="Describe a diagram or workflow (Enter to generate, Shift+Enter for newline)"
@@ -3135,7 +3224,7 @@ export default function App() {
             />
             <button
               type="button"
-              onClick={() => runAiTask("diagram")}
+              onClick={() => void runAiTask("diagram")}
               className="absolute bottom-2 right-2 p-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow"
               title="Generate diagram"
             >
@@ -3156,7 +3245,7 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setAiPrompt(chip.prompt);
-                    runAiTask("diagram", chip.prompt);
+                    void runAiTask("diagram", chip.prompt);
                   }}
                   className={`px-2 py-0.5 rounded-full text-[10px] font-medium border hover:border-indigo-500 ${
                     darkMode ? "bg-slate-800 border-slate-700" : "bg-slate-100 border-slate-200"
@@ -3178,11 +3267,11 @@ export default function App() {
           </div>
 
           {/* Quick AI Actions */}
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-3 gap-1.5">
             <button
               type="button"
-              onClick={() => runAiTask("cluster")}
-              className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-xl text-xs font-medium border ${
+              onClick={() => void runAiTask("cluster")}
+              className={`flex items-center justify-center gap-1 px-2 py-1.5 rounded-xl text-xs font-medium border ${
                 darkMode ? "bg-slate-800/80 border-slate-700 hover:bg-slate-800" : "bg-slate-50 border-slate-200 hover:bg-slate-100"
               }`}
             >
@@ -3190,12 +3279,22 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => runAiTask("summary")}
-              className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-xl text-xs font-medium border ${
+              onClick={() => void runAiTask("summary")}
+              className={`flex items-center justify-center gap-1 px-2 py-1.5 rounded-xl text-xs font-medium border ${
                 darkMode ? "bg-slate-800/80 border-slate-700 hover:bg-slate-800" : "bg-slate-50 border-slate-200 hover:bg-slate-100"
               }`}
             >
-              <FileText size={13} className="text-indigo-500" /> Summarize
+              <FileText size={13} className="text-indigo-500" /> Summary
+            </button>
+            <button
+              type="button"
+              disabled={critiqueBusy}
+              onClick={() => void runAiTask("critique")}
+              className={`flex items-center justify-center gap-1 px-2 py-1.5 rounded-xl text-xs font-medium border disabled:opacity-40 ${
+                darkMode ? "bg-slate-800/80 border-slate-700 hover:bg-slate-800" : "bg-slate-50 border-slate-200 hover:bg-slate-100"
+              }`}
+            >
+              <Sparkles size={13} className="text-violet-500" /> Critique
             </button>
           </div>
 
@@ -3297,7 +3396,7 @@ export default function App() {
                   {aiJob.status === "error" && lastAiRequest && (
                     <button
                       type="button"
-                      onClick={() => runAiTask(lastAiRequest.task, lastAiRequest.prompt)}
+                      onClick={() => void runAiTask(lastAiRequest.task, lastAiRequest.prompt)}
                       className="text-[10px] font-semibold text-indigo-400 hover:underline"
                     >
                       Retry
@@ -3634,6 +3733,7 @@ export default function App() {
                   const nextId = openCommentId === pin.id ? null : pin.id;
                   setOpenCommentId(nextId);
                   setCommentError(null);
+                  setCommentDirty(false);
                   if (nextId) setCommentDraftText(pin.text);
                 }}
                 className={`w-7 h-7 rounded-full rounded-bl-none flex items-center justify-center text-white shadow-md ring-2 ring-white hover:scale-110 transition ${
@@ -3679,12 +3779,13 @@ export default function App() {
                         if (cur && yc) docRef.current?.transact(() => yc.set(pin.id, { ...cur, text: e.target.value }));
                       } else if (canComment) {
                         setCommentDraftText(e.target.value);
+                        setCommentDirty(true);
                       }
                     }}
                     onKeyDown={(e) => {
                       if (!canEdit && canComment && (e.ctrlKey || e.metaKey) && e.key === "Enter") {
                         e.preventDefault();
-                        saveCommentText(pin);
+                        void saveCommentText(pin);
                       }
                     }}
                     placeholder={canComment ? "Write a comment (try @owner)..." : "Read-only"}
@@ -3698,7 +3799,7 @@ export default function App() {
                     <div className="flex justify-end">
                       <button
                         disabled={commentBusy || !commentDraftText.trim() || commentDraftText.trim() === pin.text.trim()}
-                        onClick={() => saveCommentText(pin)}
+                        onClick={() => void saveCommentText(pin)}
                         className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold disabled:opacity-40"
                       >
                         {commentBusy ? "Saving..." : "Save"}
@@ -3737,7 +3838,7 @@ export default function App() {
                   onKeyDown={(e) => {
                     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
                       e.preventDefault();
-                      submitDraftComment();
+                      void submitDraftComment();
                     }
                   }}
                   placeholder="Write a comment (try @owner)..."
@@ -3749,7 +3850,7 @@ export default function App() {
                   <span className="text-[10px] opacity-50">Ctrl+Enter to post</span>
                   <button
                     disabled={commentBusy || !draftComment.text.trim()}
-                    onClick={submitDraftComment}
+                    onClick={() => void submitDraftComment()}
                     className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold disabled:opacity-40"
                   >
                     {commentBusy ? "Posting..." : "Post"}

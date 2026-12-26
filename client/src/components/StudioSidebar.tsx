@@ -22,6 +22,7 @@ import {
   ArrowUp,
   ArrowDown,
   ImagePlus,
+  Sparkles,
 } from "lucide-react";
 import { type BoardObject, COLORS, type Role, type SidebarTab, type Tool } from "../types";
 
@@ -45,6 +46,8 @@ interface StudioSidebarProps {
   onApplyTemplate: (kind: "architecture" | "retro" | "roadmap" | "flowchart") => void;
   onUndo: () => void;
   onRedo: () => void;
+  onRunAiCritique?: () => void;
+  critiqueBusy?: boolean;
 }
 
 const STICKY_COLORS = ["#FEF08A", "#FBCFE8", "#BFDBFE", "#BBF7D0", "#DDD6FE", "#FED7AA"];
@@ -70,6 +73,8 @@ export default function StudioSidebar({
   onApplyTemplate,
   onUndo,
   onRedo,
+  onRunAiCritique,
+  critiqueBusy = false,
 }: StudioSidebarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -223,6 +228,17 @@ export default function StudioSidebar({
           <Layers size={17} />
           <span>Layers</span>
         </button>
+        {onRunAiCritique && (
+          <button
+            title={canEdit ? "AI Critique (drop comment pins)" : `AI Critique (disabled for ${role})`}
+            disabled={!canEdit || critiqueBusy}
+            onClick={onRunAiCritique}
+            className={iconBtn(critiqueBusy, !canEdit || critiqueBusy)}
+          >
+            <Sparkles size={16} />
+            <span>Critique</span>
+          </button>
+        )}
 
         <div className="flex-1" />
         <button title="Undo (Ctrl+Z)" disabled={!canEdit} onClick={onUndo} className={iconBtn(false, !canEdit)}>
@@ -387,6 +403,23 @@ export default function StudioSidebar({
 
             {activeTab === "templates" && (
               <div className="flex flex-col gap-2.5">
+                {onRunAiCritique && (
+                  <button
+                    disabled={!canEdit || critiqueBusy}
+                    onClick={onRunAiCritique}
+                    className={`w-full text-left p-3 rounded-xl border transition disabled:opacity-40 flex items-start gap-2.5 ${cardCls}`}
+                  >
+                    <Sparkles size={16} className="text-violet-500 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-semibold text-xs mb-0.5">
+                        {critiqueBusy ? "Running AI Critique..." : "AI Architecture Critique"}
+                      </div>
+                      <div className="text-[11px] opacity-65 leading-snug">
+                        Detect disconnected nodes & drop comment pins
+                      </div>
+                    </div>
+                  </button>
+                )}
                 {[
                   { id: "architecture" as const, title: "Microservices", desc: "Client, Gateway, Queue & DB with smart arrows", color: "#BFDBFE" },
                   { id: "flowchart" as const, title: "Decision Flowchart", desc: "Pill start, box step, diamond decision & branches", color: "#FEF08A" },
