@@ -25,7 +25,6 @@ import {
   type FontFamilyKey,
   SWATCHES,
   type StrokeStyle,
-  TEXT_SWATCHES,
   type Tool,
   resolveFontSize,
   resolveRadius,
@@ -152,20 +151,25 @@ export default function StudioRibbon({
   }, [singleObj?.id, singleFontSize]);
 
   const barCls = darkMode
-    ? "bg-slate-900 border-slate-800 text-slate-100"
-    : "bg-white border-slate-200 text-slate-700";
-  const divCls = darkMode ? "h-5 w-px bg-slate-700/80 mx-1 shrink-0" : "h-5 w-px bg-slate-200 mx-1 shrink-0";
+    ? "bg-slate-950/90 border-slate-800/90 text-slate-100 backdrop-blur"
+    : "bg-white/95 border-slate-200/90 text-slate-700 backdrop-blur";
+  const divCls = darkMode ? "h-4 w-px bg-slate-800 mx-1.5 shrink-0" : "h-4 w-px bg-slate-200 mx-1.5 shrink-0";
+  const groupCls = darkMode
+    ? "flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-slate-900/80 border border-slate-800/80 shrink-0"
+    : "flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-slate-50/90 border border-slate-200/70 shrink-0";
   const btnCls = (active?: boolean) =>
-    `p-1.5 rounded-lg text-xs transition shrink-0 flex items-center justify-center ${
+    `p-1.5 rounded-md text-xs transition shrink-0 flex items-center justify-center ${
       active
-        ? "bg-indigo-600 text-white shadow-sm"
+        ? "bg-indigo-600 text-white shadow-xs"
         : darkMode
         ? "hover:bg-slate-800 text-slate-200"
-        : "hover:bg-slate-100 text-slate-700"
+        : "hover:bg-slate-200/70 text-slate-700"
     }`;
   const inputCls = darkMode
-    ? "bg-slate-800 border-slate-700 text-slate-100"
-    : "bg-slate-50 border-slate-200 text-slate-800";
+    ? "bg-slate-900 border-slate-700 text-slate-100"
+    : "bg-white border-slate-200 text-slate-800";
+  const badgeCls =
+    "font-medium text-[11px] px-2 py-0.5 rounded-md bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 shrink-0";
 
   const hasStrokeSelected = selectedObjs.some((o) => o.type === "stroke");
   const isDrawingTool = activeTool === "pen" || activeTool === "highlighter";
@@ -189,8 +193,8 @@ export default function StudioRibbon({
     const currentStrokeWidth = primaryStroke ? resolveStrokeWidth(primaryStroke) : 3;
 
     return (
-      <div className="flex items-center gap-1 shrink-0">
-        <span className="text-[10px] font-semibold uppercase tracking-wider opacity-60 mr-0.5">Ink</span>
+      <div className="flex items-center gap-1.5 shrink-0">
+        <span className="text-[10px] font-medium uppercase tracking-wider opacity-55">Ink</span>
         {INK_SWATCHES.map((hex) => (
           <button
             key={hex}
@@ -219,7 +223,7 @@ export default function StudioRibbon({
                 key={w}
                 type="button"
                 onClick={() => onPatchSelected({ strokeWidth: w })}
-                className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono border transition ${
                   currentStrokeWidth === w
                     ? "bg-indigo-600 text-white border-indigo-600"
                     : darkMode
@@ -237,35 +241,37 @@ export default function StudioRibbon({
     );
   };
 
-  // Empty selection (or drawing tool active): show ink controls for pen/highlighter, else canvas controls
+  // Empty selection (or read-only): canvas & ink controls
   if (selectedObjs.length === 0 || !canEdit) {
     return (
       <div
         onMouseDown={(e) => e.stopPropagation()}
-        className={`fixed top-12 left-0 right-0 z-30 h-11 px-4 border-b flex items-center justify-between text-xs gap-3 overflow-x-auto ${barCls}`}
+        className={`fixed top-12 left-0 right-0 z-30 h-11 px-3 border-b flex items-center justify-between text-xs gap-3 overflow-x-auto ${barCls}`}
       >
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           {canEdit && isDrawingTool && (
             <>
-              {renderInkControls()}
+              <div className={groupCls}>{renderInkControls()}</div>
               <div className={divCls} />
             </>
           )}
-          <button type="button" onClick={onToggleGrid} className={btnCls(snapToGrid)} title="Toggle 20px snap grid">
-            <Grid size={14} className="mr-1" />
-            <span className="font-medium">{snapToGrid ? "Grid Snap: On" : "Grid Snap: Off"}</span>
-          </button>
-          <button type="button" onClick={onZoomToFit} className={btnCls(false)} title="Zoom to fit (0)">
-            <Maximize2 size={14} className="mr-1" />
-            <span className="font-medium">Fit Board</span>
-          </button>
+          <div className={groupCls}>
+            <button type="button" onClick={onToggleGrid} className={btnCls(snapToGrid)} title="Toggle 20px snap grid">
+              <Grid size={13} className="mr-1" />
+              <span className="font-medium">{snapToGrid ? "Snap On" : "Snap Off"}</span>
+            </button>
+            <button type="button" onClick={onZoomToFit} className={btnCls(false)} title="Zoom to fit (0)">
+              <Maximize2 size={13} className="mr-1" />
+              <span className="font-medium">Fit</span>
+            </button>
+          </div>
         </div>
         <div className="text-[11px] opacity-60 truncate">
           {canEdit
             ? isDrawingTool
-              ? "Drag on canvas to sketch · Pick ink color above · Esc or V to return to Select"
-              : "Double-click a shape to edit text · Drag empty canvas to multi-select · Hold Space to pan · Right-click for menu"
-            : "Read-only / Commenter mode — switch to Owner or Editor to unlock formatting"}
+              ? "Drag to sketch · Esc or V for Select"
+              : "Double-click to edit · Space to pan · Right-click for menu"
+            : "View-only mode — switch role to edit"}
         </div>
       </div>
     );
@@ -278,39 +284,37 @@ export default function StudioRibbon({
     return (
       <div
         onMouseDown={(e) => e.stopPropagation()}
-        className={`fixed top-12 left-0 right-0 z-30 h-11 px-4 border-b flex items-center gap-2 text-xs overflow-x-auto ${barCls}`}
+        className={`fixed top-12 left-0 right-0 z-30 h-11 px-3 border-b flex items-center gap-1.5 text-xs overflow-x-auto ${barCls}`}
       >
-        <span className="font-semibold text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-500 shrink-0">
-          {strokeObj.isHighlighter ? "Highlighter" : "Pen Stroke"}
-        </span>
-        <div className={divCls} />
-        {renderInkControls(strokeObj)}
-        <div className={divCls} />
-        <label className="flex items-center gap-1 text-[10px] opacity-80 shrink-0" title={`Opacity ${opacityPct}%`}>
-          {opacityPct}%
-          <input
-            type="range"
-            min={15}
-            max={100}
-            value={opacityPct}
-            onChange={(e) => onPatchSelected({ opacity: Number(e.target.value) / 100 })}
-            className="w-12 accent-indigo-600"
-          />
-        </label>
+        <span className={badgeCls}>{strokeObj.isHighlighter ? "Highlighter" : "Stroke"}</span>
+        <div className={groupCls}>{renderInkControls(strokeObj)}</div>
+        <div className={groupCls}>
+          <label className="flex items-center gap-1.5 text-[10px] opacity-80 shrink-0" title={`Opacity ${opacityPct}%`}>
+            <span className="w-7 text-right font-mono">{opacityPct}%</span>
+            <input
+              type="range"
+              min={15}
+              max={100}
+              value={opacityPct}
+              onChange={(e) => onPatchSelected({ opacity: Number(e.target.value) / 100 })}
+              className="w-14 accent-indigo-600"
+            />
+          </label>
+        </div>
         <div className={divCls} />
         <button type="button" onClick={() => onShiftLayer("front")} className={btnCls(false)} title="Bring to Front">
-          <ArrowUp size={14} />
+          <ArrowUp size={13} />
         </button>
         <button type="button" onClick={() => onShiftLayer("back")} className={btnCls(false)} title="Send to Back">
-          <ArrowDown size={14} />
+          <ArrowDown size={13} />
         </button>
         <button type="button" onClick={onDuplicate} className={btnCls(false)} title="Duplicate (Ctrl+D)">
-          <Copy size={14} />
+          <Copy size={13} />
         </button>
         <button
           type="button"
           onClick={onDelete}
-          className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-500 text-[11px] font-semibold shrink-0"
+          className="flex items-center gap-1 px-2 py-1 rounded-md bg-red-500/10 hover:bg-red-500/20 text-red-500 text-[11px] font-medium shrink-0"
         >
           <Trash2 size={13} /> Delete
         </button>
@@ -324,49 +328,47 @@ export default function StudioRibbon({
     return (
       <div
         onMouseDown={(e) => e.stopPropagation()}
-        className={`fixed top-12 left-0 right-0 z-30 h-11 px-4 border-b flex items-center gap-2 text-xs overflow-x-auto ${barCls}`}
+        className={`fixed top-12 left-0 right-0 z-30 h-11 px-3 border-b flex items-center gap-1.5 text-xs overflow-x-auto ${barCls}`}
       >
-        <span className="font-semibold text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-500 shrink-0">
-          Arrow Connector
-        </span>
-        <div className={divCls} />
-        <label className="flex items-center gap-1.5 shrink-0 text-[11px]">
-          Color
-          <input
-            type="color"
-            value={conn.strokeColor || (darkMode ? "#94A3B8" : "#475569")}
-            onChange={(e) => onPatchSelected({ strokeColor: e.target.value })}
-            className="w-6 h-6 rounded border-0 cursor-pointer bg-transparent"
-          />
-        </label>
-        <label className="flex items-center gap-1.5 shrink-0 text-[11px]">
-          Width
+        <span className={badgeCls}>Connector</span>
+        <div className={groupCls}>
+          <label className="flex items-center gap-1.5 shrink-0 text-[11px]">
+            <span className="opacity-65">Color</span>
+            <input
+              type="color"
+              value={conn.strokeColor || (darkMode ? "#94A3B8" : "#475569")}
+              onChange={(e) => onPatchSelected({ strokeColor: e.target.value })}
+              className="w-5 h-5 rounded border-0 cursor-pointer bg-transparent"
+            />
+          </label>
           <select
             value={conn.strokeWidth || 2.5}
             onChange={(e) => onPatchSelected({ strokeWidth: Number(e.target.value) })}
-            className={`px-2 py-1 rounded border text-[11px] outline-none ${inputCls}`}
+            className={`h-6 px-1.5 rounded border text-[11px] outline-none ${inputCls}`}
+            title="Connector width"
           >
             <option value={1.5}>1.5px</option>
             <option value={2.5}>2.5px</option>
             <option value={4}>4px</option>
             <option value={6}>6px</option>
           </select>
-        </label>
-        <select
-          value={conn.strokeStyle || "solid"}
-          onChange={(e) => onPatchSelected({ strokeStyle: e.target.value as StrokeStyle })}
-          className={`px-2 py-1 rounded border text-[11px] outline-none shrink-0 ${inputCls}`}
-        >
-          <option value="solid">Solid</option>
-          <option value="dashed">Dashed</option>
-        </select>
+          <select
+            value={conn.strokeStyle || "solid"}
+            onChange={(e) => onPatchSelected({ strokeStyle: e.target.value as StrokeStyle })}
+            className={`h-6 px-1.5 rounded border text-[11px] outline-none shrink-0 ${inputCls}`}
+            title="Connector style"
+          >
+            <option value="solid">Solid</option>
+            <option value="dashed">Dashed</option>
+          </select>
+        </div>
         <div className={divCls} />
         <button
           type="button"
           onClick={onDelete}
-          className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-500 text-[11px] font-semibold shrink-0"
+          className="flex items-center gap-1 px-2 py-1 rounded-md bg-red-500/10 hover:bg-red-500/20 text-red-500 text-[11px] font-medium shrink-0"
         >
-          <Trash2 size={13} /> Delete Arrow
+          <Trash2 size={13} /> Delete
         </button>
       </div>
     );
@@ -379,40 +381,36 @@ export default function StudioRibbon({
     return (
       <div
         onMouseDown={(e) => e.stopPropagation()}
-        className={`fixed top-12 left-0 right-0 z-30 h-11 px-4 border-b flex items-center gap-1.5 text-xs overflow-x-auto ${barCls}`}
+        className={`fixed top-12 left-0 right-0 z-30 h-11 px-3 border-b flex items-center gap-1.5 text-xs overflow-x-auto ${barCls}`}
       >
-        <span className="font-semibold text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-500 shrink-0">
-          {selectedObjs.length} selected
-        </span>
-        <div className={divCls} />
-        <span className="text-[10px] uppercase tracking-wider opacity-50 mr-0.5 shrink-0">Align</span>
-        {(["left", "centerX", "right", "top", "centerY", "bottom"] as AlignMode[]).map((m) => (
-          <button key={m} type="button" onClick={() => onAlign(m)} className={btnCls(false)} title={`Align ${m}`}>
-            <AlignIcon kind={m} />
+        <span className={badgeCls}>{selectedObjs.length} selected</span>
+        <div className={groupCls}>
+          {(["left", "centerX", "right", "top", "centerY", "bottom"] as AlignMode[]).map((m) => (
+            <button key={m} type="button" onClick={() => onAlign(m)} className={btnCls(false)} title={`Align ${m}`}>
+              <AlignIcon kind={m} />
+            </button>
+          ))}
+          <div className={divCls} />
+          <button
+            type="button"
+            onClick={() => onAlign("distH")}
+            disabled={!canDist}
+            className={`${btnCls(false)} disabled:opacity-30`}
+            title="Distribute Horizontally (3+ items)"
+          >
+            <AlignIcon kind="distH" />
           </button>
-        ))}
-        <div className={divCls} />
-        <span className="text-[10px] uppercase tracking-wider opacity-50 mr-0.5 shrink-0">Distribute</span>
-        <button
-          type="button"
-          onClick={() => onAlign("distH")}
-          disabled={!canDist}
-          className={`${btnCls(false)} disabled:opacity-30`}
-          title="Distribute Horizontally (3+ items)"
-        >
-          <AlignIcon kind="distH" />
-        </button>
-        <button
-          type="button"
-          onClick={() => onAlign("distV")}
-          disabled={!canDist}
-          className={`${btnCls(false)} disabled:opacity-30`}
-          title="Distribute Vertically (3+ items)"
-        >
-          <AlignIcon kind="distV" />
-        </button>
-        <div className={divCls} />
-        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => onAlign("distV")}
+            disabled={!canDist}
+            className={`${btnCls(false)} disabled:opacity-30`}
+            title="Distribute Vertically (3+ items)"
+          >
+            <AlignIcon kind="distV" />
+          </button>
+        </div>
+        <div className={groupCls}>
           {SWATCHES.slice(0, 6).map((hex) => (
             <button
               key={hex}
@@ -426,13 +424,13 @@ export default function StudioRibbon({
         </div>
         <div className={divCls} />
         <button type="button" onClick={() => onShiftLayer("front")} className={btnCls(false)} title="Bring to Front">
-          <ArrowUp size={14} />
+          <ArrowUp size={13} />
         </button>
         <button type="button" onClick={() => onShiftLayer("back")} className={btnCls(false)} title="Send to Back">
-          <ArrowDown size={14} />
+          <ArrowDown size={13} />
         </button>
         <button type="button" onClick={onDuplicate} className={btnCls(false)} title="Duplicate (Ctrl+D)">
-          <Copy size={14} />
+          <Copy size={13} />
         </button>
         <button
           type="button"
@@ -440,21 +438,21 @@ export default function StudioRibbon({
           className={btnCls(allLocked)}
           title={allLocked ? "Unlock all" : "Lock all"}
         >
-          {allLocked ? <Lock size={14} /> : <Unlock size={14} />}
+          {allLocked ? <Lock size={13} /> : <Unlock size={13} />}
         </button>
         <button
           type="button"
           onClick={onDelete}
-          className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/15 shrink-0"
+          className="p-1.5 rounded-md text-red-500 hover:bg-red-500/15 shrink-0"
           title="Delete selected (Del)"
         >
-          <Trash2 size={14} />
+          <Trash2 size={13} />
         </button>
       </div>
     );
   }
 
-  // Single-node full Canva / MS Word formatting ribbon
+  // Single-node formatting ribbon
   const obj = selectedObjs[0];
   const fontSizePx = resolveFontSize(obj);
   const strokeW = resolveStrokeWidth(obj);
@@ -466,111 +464,106 @@ export default function StudioRibbon({
   return (
     <div
       onMouseDown={(e) => e.stopPropagation()}
-      className={`fixed top-12 left-0 right-0 z-30 h-11 px-3 border-b flex items-center gap-1 text-xs overflow-x-auto ${barCls}`}
+      className={`fixed top-12 left-0 right-0 z-30 h-11 px-3 border-b flex items-center gap-1.5 text-xs overflow-x-auto ${barCls}`}
     >
-      {/* Font Family */}
-      <select
-        value={obj.fontFamily || "sans"}
-        onChange={(e) => onPatchSelected({ fontFamily: e.target.value as FontFamilyKey })}
-        className={`h-7 px-1.5 rounded-md border text-[11px] font-medium outline-none shrink-0 ${inputCls}`}
-        title="Font family"
-      >
-        {(Object.keys(FONT_FAMILIES) as FontFamilyKey[]).map((key) => (
-          <option key={key} value={key}>
-            {FONT_FAMILIES[key].label}
-          </option>
-        ))}
-      </select>
+      {/* Typography */}
+      <div className={groupCls}>
+        <select
+          value={obj.fontFamily || "sans"}
+          onChange={(e) => onPatchSelected({ fontFamily: e.target.value as FontFamilyKey })}
+          className={`h-6 px-1.5 rounded border text-[11px] font-medium outline-none shrink-0 ${inputCls}`}
+          title="Font family"
+        >
+          {(Object.keys(FONT_FAMILIES) as FontFamilyKey[]).map((key) => (
+            <option key={key} value={key}>
+              {FONT_FAMILIES[key].label}
+            </option>
+          ))}
+        </select>
 
-      {/* Numeric Font Size (10–72px) */}
-      <div className={`flex items-center border rounded-md h-7 shrink-0 ${inputCls}`}>
-        <button
-          type="button"
-          onClick={() => onPatchSelected({ fontSizePx: Math.max(10, fontSizePx - 2) })}
-          className="px-1.5 h-full hover:bg-indigo-500/15 rounded-l-md"
-          title="Decrease font size"
-        >
-          <Minus size={11} />
+        <div className={`flex items-center border rounded h-6 shrink-0 ${inputCls}`}>
+          <button
+            type="button"
+            onClick={() => onPatchSelected({ fontSizePx: Math.max(10, fontSizePx - 2) })}
+            className="px-1 h-full hover:bg-indigo-500/15 rounded-l"
+            title="Decrease font size"
+          >
+            <Minus size={11} />
+          </button>
+          <input
+            type="number"
+            min={10}
+            max={72}
+            value={fontSizeDraft}
+            onChange={(e) => setFontSizeDraft(e.target.value)}
+            onBlur={commitFontSizeDraft}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitFontSizeDraft();
+              }
+            }}
+            className="w-8 text-center bg-transparent text-[11px] font-semibold outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+          />
+          <button
+            type="button"
+            onClick={() => onPatchSelected({ fontSizePx: Math.min(72, fontSizePx + 2) })}
+            className="px-1 h-full hover:bg-indigo-500/15 rounded-r"
+            title="Increase font size"
+          >
+            <Plus size={11} />
+          </button>
+        </div>
+
+        <button type="button" onClick={() => onPatchSelected({ bold: !obj.bold })} className={btnCls(obj.bold)} title="Bold">
+          <Bold size={13} />
         </button>
-        <input
-          type="number"
-          min={10}
-          max={72}
-          value={fontSizeDraft}
-          onChange={(e) => setFontSizeDraft(e.target.value)}
-          onBlur={commitFontSizeDraft}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              commitFontSizeDraft();
-            }
-          }}
-          className="w-9 text-center bg-transparent text-[11px] font-semibold outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-        />
+        <button type="button" onClick={() => onPatchSelected({ italic: !obj.italic })} className={btnCls(obj.italic)} title="Italic">
+          <Italic size={13} />
+        </button>
+        <button type="button" onClick={() => onPatchSelected({ underline: !obj.underline })} className={btnCls(obj.underline)} title="Underline">
+          <Underline size={13} />
+        </button>
+        <button type="button" onClick={() => onPatchSelected({ strikethrough: !obj.strikethrough })} className={btnCls(obj.strikethrough)} title="Strikethrough">
+          <Strikethrough size={13} />
+        </button>
+
+        <label className="relative flex flex-col items-center justify-center w-6 h-6 rounded-md hover:bg-indigo-500/15 cursor-pointer shrink-0" title="Text color">
+          <span className="text-[11px] font-bold leading-none">A</span>
+          <span
+            className="w-3.5 h-1 rounded-full mt-0.5 border border-slate-400/40"
+            style={{ backgroundColor: resolveTextColor(obj, darkMode) }}
+          />
+          <input
+            type="color"
+            value={resolveTextColor(obj, darkMode)}
+            onChange={(e) => onPatchSelected({ textColor: e.target.value })}
+            className="absolute inset-0 opacity-0 cursor-pointer"
+          />
+        </label>
+      </div>
+
+      {/* Alignment */}
+      <div className={groupCls}>
+        <button type="button" onClick={() => onPatchSelected({ align: "left" })} className={btnCls(obj.align === "left")} title="Align Left">
+          <AlignLeft size={13} />
+        </button>
         <button
           type="button"
-          onClick={() => onPatchSelected({ fontSizePx: Math.min(72, fontSizePx + 2) })}
-          className="px-1.5 h-full hover:bg-indigo-500/15 rounded-r-md"
-          title="Increase font size"
+          onClick={() => onPatchSelected({ align: "center" })}
+          className={btnCls(!obj.align || obj.align === "center")}
+          title="Align Center"
         >
-          <Plus size={11} />
+          <AlignCenter size={13} />
+        </button>
+        <button type="button" onClick={() => onPatchSelected({ align: "right" })} className={btnCls(obj.align === "right")} title="Align Right">
+          <AlignRight size={13} />
         </button>
       </div>
 
-      <div className={divCls} />
-
-      {/* B / I / U / S */}
-      <button type="button" onClick={() => onPatchSelected({ bold: !obj.bold })} className={btnCls(obj.bold)} title="Bold">
-        <Bold size={13} />
-      </button>
-      <button type="button" onClick={() => onPatchSelected({ italic: !obj.italic })} className={btnCls(obj.italic)} title="Italic">
-        <Italic size={13} />
-      </button>
-      <button type="button" onClick={() => onPatchSelected({ underline: !obj.underline })} className={btnCls(obj.underline)} title="Underline">
-        <Underline size={13} />
-      </button>
-      <button type="button" onClick={() => onPatchSelected({ strikethrough: !obj.strikethrough })} className={btnCls(obj.strikethrough)} title="Strikethrough">
-        <Strikethrough size={13} />
-      </button>
-
-      {/* Text Color */}
-      <label className="relative flex flex-col items-center justify-center w-7 h-7 rounded-lg hover:bg-indigo-500/15 cursor-pointer shrink-0" title="Text color">
-        <span className="text-[11px] font-bold leading-none">A</span>
-        <span
-          className="w-4 h-1 rounded-full mt-0.5 border border-slate-400/40"
-          style={{ backgroundColor: resolveTextColor(obj, darkMode) }}
-        />
-        <input
-          type="color"
-          value={resolveTextColor(obj, darkMode)}
-          onChange={(e) => onPatchSelected({ textColor: e.target.value })}
-          className="absolute inset-0 opacity-0 cursor-pointer"
-        />
-      </label>
-
-      <div className={divCls} />
-
-      {/* Alignment */}
-      <button type="button" onClick={() => onPatchSelected({ align: "left" })} className={btnCls(obj.align === "left")} title="Align Left">
-        <AlignLeft size={13} />
-      </button>
-      <button
-        type="button"
-        onClick={() => onPatchSelected({ align: "center" })}
-        className={btnCls(!obj.align || obj.align === "center")}
-        title="Align Center"
-      >
-        <AlignCenter size={13} />
-      </button>
-      <button type="button" onClick={() => onPatchSelected({ align: "right" })} className={btnCls(obj.align === "right")} title="Align Right">
-        <AlignRight size={13} />
-      </button>
-
-      <div className={divCls} />
-
-      {/* Fill Color Quick Picker + Swatches */}
-      <div className="flex items-center gap-1 shrink-0" title="Fill color">
-        <label className="relative w-5 h-5 rounded border border-slate-400/60 cursor-pointer overflow-hidden shrink-0" title="Custom fill">
+      {/* Fill & Border */}
+      <div className={groupCls}>
+        <label className="relative w-4 h-4 rounded border border-slate-400/60 cursor-pointer overflow-hidden shrink-0" title="Custom fill">
           <span
             className="block w-full h-full"
             style={{
@@ -593,7 +586,7 @@ export default function StudioRibbon({
             type="button"
             onClick={() => onPatchSelected({ color: hex })}
             style={{ backgroundColor: hex }}
-            className={`w-4 h-4 rounded-full border border-slate-400/50 transition hover:scale-110 ${
+            className={`w-3.5 h-3.5 rounded-full border border-slate-400/50 transition hover:scale-110 ${
               obj.color === hex ? "ring-2 ring-indigo-500" : ""
             }`}
             title={hex}
@@ -609,17 +602,20 @@ export default function StudioRibbon({
             None
           </button>
         )}
-      </div>
 
-      <div className={divCls} />
+        <div className={divCls} />
 
-      {/* Border / Stroke */}
-      <div className="flex items-center gap-1 shrink-0">
         <label className="relative w-4 h-4 rounded border-2 cursor-pointer shrink-0" style={{ borderColor: obj.strokeColor || "#64748B" }} title="Border color">
           <input
             type="color"
             value={obj.strokeColor || "#64748B"}
-            onChange={(e) => onPatchSelected({ strokeColor: e.target.value, strokeStyle: strokeS === "none" ? "solid" : strokeS, strokeWidth: strokeW || 1.5 })}
+            onChange={(e) =>
+              onPatchSelected({
+                strokeColor: e.target.value,
+                strokeStyle: strokeS === "none" ? "solid" : strokeS,
+                strokeWidth: strokeW || 1.5,
+              })
+            }
             className="absolute inset-0 opacity-0 cursor-pointer"
           />
         </label>
@@ -633,7 +629,7 @@ export default function StudioRibbon({
               onPatchSelected({ strokeStyle: st as StrokeStyle, strokeWidth: Number(w) });
             }
           }}
-          className={`h-7 px-1 rounded-md border text-[10px] outline-none ${inputCls}`}
+          className={`h-6 px-1 rounded border text-[10px] outline-none ${inputCls}`}
           title="Border style & width"
         >
           <option value="none">No border</option>
@@ -644,51 +640,37 @@ export default function StudioRibbon({
         </select>
       </div>
 
-      {/* Corner Radius (for box/sticky/card/frame) */}
-      {obj.type !== "ellipse" && obj.shapeKind !== "diamond" && (
-        <label className="flex items-center gap-1 text-[10px] opacity-80 shrink-0 ml-1" title="Corner radius">
-          R
+      {/* Radius & Opacity */}
+      <div className={groupCls}>
+        {obj.type !== "ellipse" && obj.shapeKind !== "diamond" && (
+          <label className="flex items-center gap-1 text-[10px] opacity-75 shrink-0" title="Corner radius">
+            R
+            <input
+              type="range"
+              min={0}
+              max={40}
+              value={Math.min(40, radius)}
+              onChange={(e) => onPatchSelected({ borderRadius: Number(e.target.value) })}
+              className="w-11 accent-indigo-600"
+            />
+          </label>
+        )}
+        <label className="flex items-center gap-1 text-[10px] opacity-75 shrink-0" title={`Opacity ${opacityPct}%`}>
+          <span className="w-7 text-right font-mono">{opacityPct}%</span>
           <input
             type="range"
-            min={0}
-            max={40}
-            value={Math.min(40, radius)}
-            onChange={(e) => onPatchSelected({ borderRadius: Number(e.target.value) })}
-            className="w-12 accent-indigo-600"
+            min={15}
+            max={100}
+            value={opacityPct}
+            onChange={(e) => onPatchSelected({ opacity: Number(e.target.value) / 100 })}
+            className="w-11 accent-indigo-600"
           />
         </label>
-      )}
-
-      {/* Opacity */}
-      <label className="flex items-center gap-1 text-[10px] opacity-80 shrink-0 ml-1" title={`Opacity ${opacityPct}%`}>
-        {opacityPct}%
-        <input
-          type="range"
-          min={15}
-          max={100}
-          value={opacityPct}
-          onChange={(e) => onPatchSelected({ opacity: Number(e.target.value) / 100 })}
-          className="w-12 accent-indigo-600"
-        />
-      </label>
+      </div>
 
       <div className={divCls} />
 
-      {/* Quick Text Color Swatch dot shortcut for dark cards */}
-      <div className="hidden xl:flex items-center gap-0.5 shrink-0">
-        {TEXT_SWATCHES.slice(0, 3).map((tc) => (
-          <button
-            key={tc}
-            type="button"
-            onClick={() => onPatchSelected({ textColor: tc })}
-            style={{ backgroundColor: tc }}
-            className="w-3 h-3 rounded-sm border border-slate-400/50 hover:scale-125 transition"
-            title={`Text ${tc}`}
-          />
-        ))}
-      </div>
-
-      {/* Order / Lock / Hide / Duplicate / Delete */}
+      {/* Layer & Object Actions */}
       <button type="button" onClick={() => onShiftLayer("front")} className={btnCls(false)} title="Bring to Front">
         <ArrowUp size={13} />
       </button>
@@ -713,7 +695,7 @@ export default function StudioRibbon({
         type="button"
         onClick={onDelete}
         disabled={obj.locked}
-        className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/15 disabled:opacity-30 shrink-0"
+        className="p-1.5 rounded-md text-red-500 hover:bg-red-500/15 disabled:opacity-30 shrink-0"
         title="Delete (Del)"
       >
         <Trash2 size={13} />
